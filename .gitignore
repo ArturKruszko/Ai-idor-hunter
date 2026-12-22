@@ -1,0 +1,8 @@
+# Model weights & local environments
+*.gguf
+venv/
+__pycache__/
+
+# Sensitive traffic captures & local audit reports
+*.har
+report.md
