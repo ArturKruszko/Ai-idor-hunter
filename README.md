@@ -1,107 +1,503 @@
-# ai-idor-hunter
+# Ai-idor-hunter
 
-Passive HTTP/GraphQL traffic analyzer for identifying Insecure Direct Object Reference (IDOR) and Broken Access Control vulnerabilities in `.har` archives. Powered by a locally hosted `Qwen2.5-Coder-7B-Instruct` model configured via Ollama.
+**Version: 0.3.0 (pre-release)** — see [CHANGELOG.md](CHANGELOG.md). Validated
+against a synthetic two-account harness (`tests/make_val_har.py`) and one
+PortSwigger lab run. No live bug bounty program has been run through it
+end-to-end. Expect behavior to change before `1.0.0`.
 
-## Overview
+Passive HAR analyzer for IDOR and broken access control triage.
 
-Automated active scanners generate high request volumes, trigger WAF rate limits, and frequently violate Bug Bounty program rules (e.g., Meta Bug Bounty, Google VRP). Furthermore, static regex rules miss access control flaws hidden inside nested GraphQL mutations or encoded object identifiers.
+Two exported HAR files in, a ranked triage report out. No proxy, no replay, no
+traffic to the target. Every prompt pairs the request with the real server
+response that came back, and the measurable part of the comparison is computed
+in Python before the model sees anything.
 
-`ai-idor-hunter` operates **100% passively** on browser/proxy traffic exports (`.har`). It deduplicates API endpoints by method, path, and query parameter signatures, strips sensitive session credentials, pairs each sanitized request with its actual HTTP response (`status`, `Content-Type`, and body snippet) to prevent LLM hallucinations, and evaluates object-level authorization risks locally on consumer hardware (8GB VRAM).
+> Triage only. Nothing this prints is a confirmed finding until you replay it
+> yourself with a second account, and only on targets and accounts you are
+> authorized to test.
+
+---
 
 ## Architecture
 
-```text
-[Browser / Burp Suite] 
-        │ (Export .har)
-        ▼
-┌─────────────────────┐
-│   HAR Pre-Processor │ ──► Filters static assets (.js, .css, media)
-│     (scanner.py)    │ ──► Deduplicates endpoints (method + path + query keys)
-│                     │ ──► Redacts tokens & pairs Request + Response snippets
-└─────────┬───────────┘
-          │ Sanitized HTTP Exchange
-          ▼
-┌─────────────────────┐
-│   Ollama Runtime    │ ──► Specialized Qwen2.5-Coder-7B (idor-hunter)
-│   (Local 8GB GPU)   │ ──► Grounded analysis against actual server responses
-└─────────┬───────────┘
-          │ Structured Risk Assessment (HIGH / MEDIUM / LOW)
-          ▼
-[Markdown Audit Report (report.md)]
+The project is three layers that never blur into each other. The analyzer is the
+only layer that touches real data; the generator and the Modelfile exist so the
+analyzer's model behaves predictably.
+
+```
+        account A.har            account B.har
+              |                        |
+              +-----------+------------+
+                          |
+                  [1] PARSER  (scanner.py)
+              sanitize - filter - clip - key
+                          |
+                  [2] PAIRING  (scanner.py)
+          same object first, same shape as fallback
+                          |
+                  [3] SIGNALS  (scanner.py)
+        status, sizes, id overlap, data overlap, method, HPP
+                          |
+                  [4] PROMPT  (scanner.py)
+        instruction + contract + measured facts + evidence
+                          |
+                  [5] MODEL  (Ollama, Modelfile)
+                  verdict from evidence only
+                          |
+                  [5b] CAP  (scanner.py)
+          unproven HIGH with no cross-account signal -> MEDIUM
+                          |
+                  [6] REPORT  (scanner.py)
+        ranked markdown, JSON with the signal breakdown, PII redacted
 ```
 
-## Detection Coverage
+**Layer split.** Steps 1-3, 5b and 6 are deterministic Python. Step 5 is the only
+non-deterministic part, and it is fed the output of step 3 so it interprets
+instead of measuring. If a finding looks wrong, the question is always "which
+signal was wrong", never "what did the model feel".
 
-The `idor-hunter` model and dataset (`dataset/idor_train.jsonl`) cover:
-- **Query & Path Object References:** Exposed user IDs, UUIDs, and numeric identifiers (`?id=`, `/users/{id}`).
-- **GraphQL Relay Node IDs:** Base64-encoded global object identifiers (`node(id: ...)`).
-- **Nested GraphQL Mutations:** Explicit `actor_id` / `user_id` parameters inside input objects.
-- **HTTP Parameter Pollution (HPP):** Duplicate query parameters exploiting parser discrepancies (`?user_id=A&user_id=B`).
-- **JSON Type Juggling:** Array-wrapped identifiers (`"project_id": [12345]`) bypassing strict scalar checks.
-- **State-Changing REST Endpoints:** Unprotected `PUT` / `DELETE` operations and format suffix bypasses (`.json`).
-- **Custom Routing Headers:** Client-controlled multi-tenant headers (`X-Tenant-Id`, `X-Account-Id`).
-- **False-Positive Suppression:** Grounded against actual HTTP responses and hard negatives including HMAC-signed cloud URLs (`X-Amz-Signature`), `/me` session aliases, and unauthenticated public endpoints.
+**The cap.** A 7B calls HIGH on a lone exchange with no cross-account evidence.
+The system prompt says not to; it does not reliably obey. Step 5b enforces it in
+code: a HIGH survives only when a signal line shows another account's identifier
+or data was reached, or when a duplicated parameter carries a foreign value. The
+downgrade is written into the report and counted in the header, so it is never
+silent. `--no-cap` disables it.
+
+**Why a local model at all.** A parser can tell you that B got 200 on A's
+identifier. It cannot tell you whether that is a scoping bug or a public object,
+and a rule engine that tries gets unreadable fast. The model writes the mechanism
+and the POC; the signals keep it honest.
+
+---
+
+## Components
+
+| Path | Layer | Role |
+| --- | --- | --- |
+| `scanner.py` | runtime | Parser, pairing, signals, prompt, model call, cap, report. The whole pipeline. |
+| `Modelfile` | model | System prompt, decision rules, output contract, eight few-shot exchanges. Wraps `qwen2.5-coder:7b`. |
+| `generate_dataset.py` | training data | Emits labeled samples that mirror the scanner prompt, for a later fine-tune. |
+| `tests/make_val_har.py` | validation | Builds a two-account HAR with known ground truth for model comparison. |
+| `tests/score_val.py` | validation | Scores a scanner JSON run against that ground truth. |
+| `tests/test_scanner.py` | verification | Regression tests for parser, pairing, signals and verdict parsing. No model required. |
+| `requirements.txt` | runtime | `requests`. Nothing else. |
+
+`scanner.py` and `Modelfile` must agree on the prompt shape and the output
+contract. Change one, change the other, or the parser stops reading verdicts.
+
+---
+
+## Pipeline stages
+
+| Stage | Deterministic | What it does |
+| --- | --- | --- |
+| Parse | yes | Drops static assets and `OPTIONS`/`HEAD`, applies `--scope`, masks bearer tokens, JWTs, session cookies and `password=`/`client_secret=`-style form fields, forwards an allowlist of headers, decodes base64 bodies, rebuilds form posts, keeps `Location`. |
+| Key | yes | Builds a masked `route_key` and a concrete `object_key` per exchange. Recognizes Meta's form-encoded GraphQL (`fb_api_req_friendly_name`, `doc_id`) and Google's `batchexecute` (`rpcids`), stripping volatile fields (`fb_dtsg`, `_reqid`, `f.sid`, ...) first. |
+| Pair | yes | Matches the same object across accounts (all exact matches resolved first). Falls back to the same shape, flagged as weaker. |
+| Signal | yes | Counts status, body size, whether B used A's identifier, whether B's response contains A's identifier or data, whether the method writes, whether a parameter is duplicated. |
+| Prompt | yes | Instruction, contract, signal block, sanitized evidence. Clipped and marker-neutralised. |
+| Model | no | Returns `RISK`, `CONFIDENCE`, `PARAMETER`, `MECHANISM`, `IMPACT`, `POC`. |
+| Cap | yes | An unproven `HIGH` with no cross-account signal is downgraded to `MEDIUM`, visibly. |
+| Report | yes | Sorts by evidence, writes markdown and optional JSON, redacts personal data in the bodies, keeps failures and unparsed verdicts visible. |
+
+`--max-endpoints` cuts after signals are computed and groups are ranked, so it
+drops the least promising groups, never the best evidence.
+
+---
+
 ## Setup
 
-### 1. Prerequisites
-- Python 3.10+
-- [Ollama](https://ollama.com) installed locally
-- GPU with at least 8GB VRAM (tested on NVIDIA RTX 5060)
-
-### 2. Model Registration
-Pull the base `qwen2.5-coder:7b` weights and create the custom `idor-hunter` model from the included `Modelfile`:
-
 ```bash
+pip install -r requirements.txt
+
 ollama pull qwen2.5-coder:7b
 ollama create idor-hunter -f Modelfile
 ```
 
-### 3. Dependencies
-```bash
-pip install requests
-```
-
-## Usage
-
-Export a `.har` file from Chrome/Edge DevTools (`Network` -> `Export HAR`) or Burp Suite, then run:
+Verify what got baked in:
 
 ```bash
-python scanner.py --har traffic.har --lang en --out report.md
+ollama show idor-hunter --modelfile
 ```
 
-*(On Windows, use `py scanner.py ...` if `python` is not mapped in your `PATH`).*
+The model is a prompt-engineered 7B, not a fine-tune. `num_ctx` is 6144 and
+`num_predict` 550; both live in `scanner.py` as `NUM_CTX` and `NUM_PREDICT` and
+must match the Modelfile.
 
-### CLI Arguments
-
-| Flag | Description | Default |
-| :--- | :--- | :--- |
-| `--har` | Path to the input `.har` file (required) | - |
-| `--lang` | Output report language (`en` or `pl`) | `en` |
-| `--out` | Destination path for the Markdown report | `report.md` |
-
-### Sample Output
-
-```text
-[*] Parsing HAR file: lab1.har
-[+] Found 5 unique API/HTTP endpoints to analyze.
-[1/5] Analyzing: GET https://web-security-academy.net HTTP/1.1...
-    -> [OK] Low risk / safe.
-[2/5] Analyzing: GET https://web-security-academy.net HTTP/1.1...
-    -> [!] POTENTIAL IDOR DETECTED!
-
-[+] Scan complete! Saved 1 potential IDOR findings to: report.md
-```
-See [sample_report.md](sample_report.md) for a complete, unedited audit report generated by `idor-hunter` against a vulnerable PortSwigger Web Security Academy lab (`User ID controlled by request parameter`).
-
-
-## Dataset Generation
-
-To regenerate or expand the synthetic training dataset (`dataset/idor_train.jsonl`):
+## Run
 
 ```bash
-python generate_dataset.py
+python scanner.py --har account_a.har --compare account_b.har --scope example.com \
+    --id-a 1001 --id-b 1002 --out report.md
 ```
 
-## Disclaimer
+| Flag | Effect |
+| --- | --- |
+| `--compare FILE` | Second account. Without it every group is a single exchange. |
+| `--scope DOMAIN` | Analyze only this domain and its subdomains, repeatable. Applied to both HARs before pairing. If it excludes everything, the run ends with `0` and a message. |
+| `--id-a`, `--id-b` | Your own account identifiers, repeatable. Needed where the target has no `/me`-style endpoint. Use values of at least three characters; a bare `1` will also match unrelated path segments. Giving the same value to both prints a warning: shared ids cancel out and can never count as cross-account proof. |
+| `--only-different` | Skip pairs whose bodies are identical. |
+| `--min-severity LOW` | Keep hard negatives in the report too. |
+| `--no-cap` | Keep unproven HIGHs at HIGH. Costs precision, buys recall on opaque bodies. |
+| `--extra-header NAME` | Forward an additional header, repeatable. |
+| `--json FILE` | Machine-readable output including the signal breakdown. |
+| `--lang pl` | Polish report body, English `RISK` tags. |
+| `--max-endpoints N` | Hard cap, applied after ranking. |
+| `--model`, `--ollama-url`, `--workers` | Runtime options. |
+| `--version` | Print the installed version and exit. |
 
-This software is provided strictly for authorized security auditing, research, and educational use within legal Bug Bounty scopes. Do not use this tool against systems or accounts without explicit authorization.
+Exit codes: `0` finished, `1` usage or input, `2` Ollama or model missing,
+`3` every analysis failed.
+
+---
+
+## Capture discipline
+
+The tool is only as good as the pair it gets. A HAR without overlapping URLs
+produces `single` groups and guesses.
+
+1. Log in as **account A**. Request the profile endpoint (`/api/v1/me` or
+   equivalent) once, so A's own identifiers get harvested — or pass `--id-a`.
+2. Browse A's objects and copy the URLs out of the network tab as you go.
+3. Log out. Log in as **account B**. Request B's profile endpoint once, or pass
+   `--id-b`.
+4. Request the **same URLs from history**, not through the UI. The UI
+   substitutes B's own ids and destroys the comparison.
+5. Export both HARs and run the scanner.
+
+These replays are live requests against the target: stay in scope and only
+change or delete objects you created yourself. Never commit HARs — they carry
+live session cookies. The scanner masks secrets in the report, but the source
+files stay raw, which is why `.gitignore` excludes `*.har`/`*.HAR`.
+
+---
+
+## Program rules
+
+Built around the rules of the programs it targets. Read the live policy of your
+target first — it overrides this summary.
+
+- [Meta Bug Bounty](https://bugbounty.meta.com/terms/): your own or test
+  accounts. If you reach someone else's data, stop, notify Meta, delete it.
+  No automated scraping.
+- [Google VRP](https://bughunters.google.com/about/rules/google-friends/google-and-alphabet-vulnerability-reward-program-vrp-rules):
+  only ever target your own accounts.
+- [Hack CERT Polska](https://hack.cert.pl/programs): read the rules (§7) of the
+  current edition before relying on anything below. The three points this
+  section relies on (own non-domain or test accounts, max 5 req/s, scanner
+  output rejected without manual verification) come from a third-party summary
+  of the November 2026 edition, not from the current one — verify independently.
+
+---
+
+## Reading the report
+
+Every finding carries `Pairing`, `Signal` and `Confidence`.
+
+- `Pairing: object` - both accounts hit the identical URL. This is the real
+  comparison.
+- `Pairing: route` - same endpoint, different ids. The model is told to discount
+  it.
+- `Signal` - measured evidence. Above 4 means B used A's identifier or received
+  A's data.
+- `Confidence` - derived from the signals, not from the model. The model's own
+  number is kept in JSON as `model_confidence` for debugging.
+
+Failures and unparsed verdicts are always reported. They are never folded into
+"safe". A `RISK: HIGH` with no supporting signal is never reported as HIGH
+either: it is downgraded with a visible `>` line under the heading, and the
+header counts how many were capped.
+
+HPP is the one case where a single exchange can legitimately be HIGH: the
+duplicated parameter carries the proof inside the request, and the signal block
+says so.
+
+**Redaction.** E-mail addresses become `v***@domain`, validated PESEL numbers
+become `<PESEL>`, and this applies to the report body and to the JSON. Endpoint
+headings stay raw so the URL is still pasteable into Burp. There is no opt-out
+flag yet.
+
+---
+
+## Real bug bounty workflow
+
+**Where it fits.** A 3000-entry HAR after a long manual session, and you want the
+40 worth looking at without configuring Autorize.
+
+**Where it does not.** Confirmation. If you can replay by hand or run Autorize,
+do that - it answers the question directly instead of ranking hypotheses.
+
+**What pays:** a 200 carrying another user's data on a read, a cross-tenant
+write, PII or billing exposure. **What does not:** a 403 that stays 403, public
+catalogs, signed S3 URLs, activity feeds scoped by session.
+
+**Before reporting**, confirm manually and include both account ids, the exact
+request pair, what the victim loses, and the fact that the tool was passive so
+you verified by hand. "200 vs 200, maybe" gets triaged as informative at best.
+
+**Usual false positives:** 404 instead of 403 (existence oracle, not access),
+objects public by design, signed URLs with a TTL, feeds returning other users'
+activity but only inside your workspace, a single exchange with no second account
+(capped to MEDIUM), and a pair where both accounts requested their own id
+(`Pairing: route`, nothing proven).
+
+---
+
+## Why passive by default
+
+Automatic replay would turn this into an ordinary active scanner. That matters
+for scope, not taste:
+
+- Under Safe Harbor clauses (Google VRP, Meta Bug Bounty and similar), passive
+  analysis of traffic you already generated is uncontroversial. Automated
+  re-issuing is a grey zone some programs want declared.
+- No replay means no rate limits, no load, no risk of a destructive `DELETE`
+  landing twice.
+- Two HAR files are the entire input. Nothing to whitelist, nothing to explain.
+
+Replay stays opt-in. Confirmation stays your job.
+
+---
+
+## Validation harness
+
+`tests/make_val_har.py` writes a synthetic two-account HAR pair plus a
+`truth.json` of expected verdicts. It exists so model changes can be judged on
+numbers instead of impressions, and so the pipeline can be exercised without a
+live target.
+
+```bash
+python tests/make_val_har.py --out-dir val --pairs 10
+```
+
+Five categories, ten pairs each by default:
+
+| Category | Shape | Expected |
+| --- | --- | --- |
+| `cross_read` | A 200 with the victim's email, B 200 with the same body | HIGH |
+| `notfound` | A 200, B 404 | MEDIUM |
+| `denied` | A 200, B 403 | LOW |
+| `public` | Both 200, public fields only, no credentials | LOW |
+| `signed` | Pre-signed URL with a TTL, both 200 | LOW |
+
+Each HAR also carries one `/me` request per account, so the identifier-overlap
+signal actually fires. Without that the set is not representative and every
+`cross_read` scores like a plain 200/200.
+
+Score a run against the truth file:
+
+```bash
+python scanner.py --har val/a.har --compare val/b.har --json val/run.json
+python tests/score_val.py --truth val/truth.json --run val/run.json
+```
+
+The scorer reports, per category, how many pairs landed in each verdict bucket,
+plus three headline numbers: `UNKNOWN` rate, HIGH precision (of the HIGHs, how
+many were `cross_read`) and contract break rate (answers missing `IMPACT` or
+`POC`). It exits `1` when precision drops below `--min-precision` (default 0.6),
+so it can gate a model swap in CI.
+
+**HIGH precision here is partly structural.** The cap strips unsupported HIGHs
+before scoring, so this number mostly measures the signal layer, not the model.
+Read `cross_read` recall at HIGH alongside it: that is what the cap can cost you,
+and it is the number `--no-cap` exists to probe.
+
+Treat the harness as a floor, not a benchmark. It proves the pipeline and the
+prompt still hold together; it does not measure how good you are at finding bugs
+on a real target. Last recorded run, `--pairs 2`: `cross_read` → `HIGH` ×2,
+`notfound` → `MEDIUM` ×2, `denied`/`public`/`signed` → `LOW` ×2 each,
+`UNKNOWN rate: 0.00`, `HIGH precision: 1.00`, `contract break rate: 0.00`. Two
+samples per category is a smoke test, not evidence — re-run with `--pairs 10`
+before trusting a model swap.
+
+---
+
+## Differences from the original version
+
+| Area | Original | Now | Why |
+| --- | --- | --- | --- |
+| Pairing key | query parameter *names* | concrete path + query values | different objects were paired as the same one |
+| Dedup cap | 2 per shape, during parse | 2 per object, 40 per route, cap after pairing | the cap dropped the partner |
+| Measurement | none, model guessed | status, size, id, data and HPP overlap in Python | a 7B cannot measure reliably |
+| Confidence | model self-report | derived from signals | calibration |
+| Unknown verdicts | filtered out at MEDIUM | always reported | parse failures vanished |
+| Headers | every `x-*` forwarded | allowlist plus `--extra-header` | noise ate the budget |
+| Redirects | 302 with no `Location` | `Location` preserved | 302 was unreadable |
+| Form bodies | `postData.text` only | `params` rebuilt | Chrome exports forms as params |
+| Base64 | no validation | `validate=True` | garbage accepted silently |
+| Prompt markers in bodies | could break the template | neutralised | prompt injection |
+| Exit codes | documented 2, returned 1 | 2 and 3 implemented | CI could not gate |
+| Model lifetime | reloaded between calls | `keep_alive 10m` | speed |
+| Repeat runs | every pair re-sent | in-process prompt cache | speed |
+| Contract | no impact field | `IMPACT` added | triagers need impact |
+| Ordering | HAR order | signal, pairing, method | the tail of the session was cut |
+| Unproven HIGH | model's own restraint | capped to MEDIUM in code, visibly | a 7B doesn't reliably self-limit |
+| PII in reports | none | e-mail and PESEL redaction in body and JSON | required for Hack CERT, good practice generally |
+| Meta/Google traffic | generic GraphQL/JSON assumed | form-GraphQL and `batchexecute` handled explicitly | real shape, tested only on synthetic requests so far |
+
+A full changelog of this release against the previous one lives in
+[CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+No model needed (20 tests). The suite pins down pairing, key building,
+filtering, sanitization, decoding, signal scoring, verdict parsing, exit codes,
+the cap (`cap_unproven_high`, including that HPP survives it), `--scope`,
+manually supplied `--id-a`/`--id-b`, the redaction helpers, and Meta/Google
+field handling. It also locks the Modelfile few-shots against the real prompt
+shape: `test_modelfile_few_shots_match_prompt_shape` fails if a few-shot's
+contract block drifts from `scanner.OUTPUT_CONTRACT`, and
+`test_modelfile_token_budget` fails if the few-shot history grows enough to
+threaten `num_ctx`. Run the suite after every change to the parser, the
+pairing logic, or the Modelfile.
+
+The validation harness is the model-facing counterpart: unit tests prove the
+pipeline, the harness proves the prompt.
+
+**Current gap:** `--no-cap` and `--only-different` have no dedicated unit test
+yet (both are exercised manually in the CHANGELOG's verification notes, not
+in `tests/`).
+
+---
+
+## Known limitations
+
+- Pairing by shape is a fallback, not a substitute for real object overlap.
+- `harvest_self_ids` reads identity keys from two JSON levels of `/me`-style
+  responses, with a regex fallback for truncated bodies. Deeply nested tenants
+  need a wider walk.
+- Response bodies clip at 900 characters, requests at 1500, `num_ctx` is 6144.
+  Very long POC sections can still hit the `num_predict` cap.
+- The synthetic harness cannot reproduce a real target's quirks. A model that
+  passes it can still be useless on a live program.
+- PII redaction recognizes e-mail addresses, date-validated PESEL numbers, and
+  nothing else. An 11-digit object id can occasionally pass the checksum and get
+  replaced by `<PESEL>` in a body. There is no `--no-redact` yet.
+- Redaction leaves endpoint headings raw by design, so a shared report still
+  exposes every tested URL and identifier.
+- Meta and Google field handling (`form_fields`, `batchexecute`) has been tested
+  against self-authored synthetic requests only, not real traffic.
+- No real bug bounty program traffic has been run through this end-to-end yet.
+- The model layer is the weak one. See below for how it fails and when to size
+  up.
+
+---
+
+## Model size: what the 7B gets wrong, and when to move to 14B
+
+`qwen2.5-coder:7b` is the default because it fits an 8 GB card next to a 6k
+context. It is also the layer most likely to produce a plausible wrong answer.
+This section is about recognising that and sizing up at the right moment, not
+about the signals - those are deterministic and do not care which model runs.
+
+### How the 7B fails
+
+| Symptom | What it looks like | Cause |
+| --- | --- | --- |
+| Verdict drift | Same exchange, different `RISK` on two runs | Temperature 0.1 is not zero; a 7B flips on thin evidence |
+| Second-block blindness | `MECHANISM` describes only account A | Context attention degrades past ~3k tokens |
+| Contract breaks | Answer starts with prose, `RISK:` line missing | Instruction following collapses on long prompts |
+| Invented headers | `MECHANISM` cites a header absent from the evidence | Pattern completion from the few-shots |
+| Unproven HIGH | `RISK: HIGH` on a single exchange with no second account | Model does not reliably follow the "no proof = MEDIUM at most" rule; caught by the cap, not left to the prompt |
+| Confidence inflation | `0.9` on a single exchange with an empty body | Model self-report is uncalibrated, which is why the report ignores it |
+| Truncated POC | Last numbered step cut mid-word | Hit `num_predict` |
+| POC that cannot work | Steps reference a UI element or endpoint that is not there | Hallucinated procedure |
+
+The first four show up as `UNKNOWN` or as findings you cannot reproduce. The
+report keeps `UNKNOWN` visible for exactly this reason: a rising count is the
+signal that the model, not the target, is the problem. The unproven-HIGH case was
+confirmed on a real lab run (own-account request scored HIGH with zero
+cross-account evidence) — it is why the cap exists in code rather than only in
+the prompt.
+
+### When the 7B is enough
+
+- Single-account triage on a short HAR, where you re-check everything anyway.
+- Uniform REST APIs with numeric or UUID identifiers and no nesting.
+- English reports.
+- You are triaging to decide what to open in Burp, not to write from the output.
+
+### When to move to 14B
+
+- `UNKNOWN` above roughly 10% of analyses on a HAR you know is clean.
+- Findings you keep discarding after manual replay - precision, not recall.
+- Long GraphQL bodies or deeply nested REST paths, where the 7B loses the
+  second block.
+- Polish output. Polish tokenises worse and the 7B drops contract lines more
+  often.
+- You paste the `MECHANISM` or `POC` into a report without rewriting it.
+
+### What 14B costs
+
+| VRAM | Realistic setup |
+| --- | --- |
+| 8 GB | 7B q4, `num_ctx` 6144. No room for 14B. |
+| 12 GB | 14B q4 fits, but `num_ctx` must drop to ~4096 to leave KV room, which starts clipping the A/B pair. |
+| 16 GB | 14B q4 at 6144, comfortable. This is the first size where the upgrade is free. |
+| 24 GB | 14B q6/q8, or 32B q4. |
+
+Latency roughly doubles to quadruples on a GPU-resident 14B; partial CPU offload
+on a 12 GB card is worse than staying on the 7B. Measure before committing.
+
+### How to measure the switch honestly
+
+Do not switch on vibes. Build the harness and run both models against it:
+
+```bash
+python tests/make_val_har.py --out-dir val --pairs 10
+
+python scanner.py --har val/a.har --compare val/b.har --json val/seven.json
+python scanner.py --har val/a.har --compare val/b.har --json val/fourteen.json \
+    --model idor-hunter-14b
+
+python tests/score_val.py --truth val/truth.json --run val/seven.json
+python tests/score_val.py --truth val/truth.json --run val/fourteen.json
+```
+
+Read the three numbers in this order: `UNKNOWN` rate, `cross_read` recall at
+HIGH, HIGH precision, contract break rate. Recall before precision, because the
+cap already props precision up. Switch when 14B moves recall or precision without
+a matching `UNKNOWN` spike.
+
+### Migration steps
+
+1. `ollama pull qwen2.5-coder:14b`
+2. Copy the Modelfile, change `FROM`, keep every `PARAMETER` line identical.
+3. `ollama create idor-hunter-14b -f Modelfile.14b`
+4. Raise `NUM_CTX` only as far as VRAM allows, keep `NUM_PREDICT` at 550.
+5. `python -m unittest discover -s tests -v` - the tests are model-agnostic and
+   must stay green.
+6. Re-run the harness and compare the numbers above.
+
+Keep both models registered. The 7B stays the fallback for laptops and for
+batches where you only want a first pass.
+
+### What does not fix a 7B
+
+- Raising temperature - the failure is attention, not randomness.
+- Adding few-shots - every example eats the same context the pair needs.
+- A longer system prompt - past a point the 7B starts skipping rules instead of
+  following more of them.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Every group is `single` | HARs do not share URLs | Re-capture following the discipline section. |
+| Every group is `route` | Each account only browsed its own ids | Re-request A's URLs while logged in as B. |
+| All findings `UNKNOWN` | Model ignores the contract | `ollama show idor-hunter --modelfile`, recreate if the system prompt is missing. |
+| `ollama` not found in PowerShell right after install | Terminal's PATH was cached before the installer updated it | Open a new terminal, or refresh `$env:Path` from Machine+User scope in the current session. |
+| `python` not found in VS Code's Run button, but Python is installed | The Windows Store Python execution alias is shadowing the real install | Use `py scanner.py ...` (the Python Launcher) instead of `python scanner.py ...`. |
+| Exit code 2 | Ollama down or model absent | Start Ollama, run `ollama create`. Note Ollama reports the model as `idor-hunter:latest`; the scanner checks for both forms. |
+| Report empty, no findings | Everything scored LOW | Re-run with `--min-severity LOW`. |
+| Everything capped to MEDIUM | No signal proves foreign access | Supply `--id-a`/`--id-b`, or use `--no-cap` to see what the model alone said. |
+| POC cut mid-sentence | `num_predict` too low for the language | Raise `NUM_PREDICT` and the Modelfile value together. |
+| Harness precision low on a known-good model | Truth file and HARs out of sync | Regenerate both with `make_val_har.py`, never edit one alone. |
