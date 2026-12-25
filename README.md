@@ -333,7 +333,15 @@ before trusting a model swap.
 | Ordering | HAR order | signal, pairing, method | the tail of the session was cut |
 | Unproven HIGH | model's own restraint | capped to MEDIUM in code, visibly | a 7B doesn't reliably self-limit |
 | PII in reports | none | e-mail and PESEL redaction in body and JSON | required for Hack CERT, good practice generally |
-| Meta/Google traffic | generic GraphQL/JSON assumed | form-GraphQL and `batchexecute` handled explicitly | real shape, tested only on synthetic requests so far |
+| Meta/Google traffic | generic GraphQL/JSON assumed | form-GraphQL and `batchexecute` handled explicitly | validated on 243 MB live Meta GraphQL/REST traffic (`Failed: 0`); `batchexecute` tested on synthetic fixtures so far |
+
+## Field validation (live traffic)
+
+Validated passively against ~243 MB of live two-account traffic (`--har` + `--compare --only-different`) captured from dedicated test accounts in the **Meta Bug Bounty** program (Instagram web client, mixed REST and Relay/GraphQL endpoints):
+
+- **Stability & throughput:** Parsed and triaged the top 80 endpoint groups across 243 MB of real SPA noise with `0` parser or inference failures (`Failed: 0`).
+- **False-positive & privacy controls:** Confirmed that the deterministic cap (`cap_unproven_high`) and secret redaction hold up on live session cookies and GraphQL payloads without leaking credentials into the Markdown report.
+- **Concrete takeaways for v0.4.0:** Live traffic exposed two high-volume noise patterns in large React/Relay apps — client telemetry endpoints (`/logging_client_events`, `/ajax/bz`) consuming `--max-endpoints` budget, and internal Relay feature flags (`__relay_internal__pv__*`) splitting identical GraphQL queries into separate groups.
 
 A full changelog of this release against the previous one lives in
 [CHANGELOG.md](CHANGELOG.md).
