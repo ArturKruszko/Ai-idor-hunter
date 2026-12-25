@@ -1,6 +1,6 @@
 # Ai-idor-hunter
 
-**Version: 0.3.3 (pre-release)** - see CHANGELOG.md. Validated against a synthetic two-account harness (`tests/make_val_har.py`), one PortSwigger lab run, ~243 MB of live two-account traffic from the Meta Bug Bounty program, and a 500-endpoint airline VDP run on HackerOne. Expect behavior to change before `1.0.0`.
+**Version: 0.3.4 (pre-release)** - see CHANGELOG.md. Validated against a synthetic two-account harness (`tests/make_val_har.py`), one PortSwigger lab run, ~243 MB of live two-account traffic from the Meta Bug Bounty program, and a 500-endpoint airline VDP run on HackerOne. Expect behavior to change before `1.0.0`.
 
 Passive HAR analyzer for IDOR and broken access control triage.
 
@@ -240,7 +240,11 @@ caller's *own* session-scoped list, not an object id someone else's account
 could be substituted into. It is not dismissed automatically (a backend
 could still resolve that position against the wrong account), but confidence
 is lowered and the report says so explicitly instead of treating the bracket
-syntax as if it were a foreign id.
+syntax as if it were a foreign id. This check looks for a real id both in the
+path and in the request body (`"companionId": 42`, `CompanionId=8842`) - a
+bracket field sitting next to an actual id in either place still counts at
+face value, since the discount only applies when the bracket is the *sole*
+evidence.
 
 **Redaction.** E-mail addresses become `v***@domain`, validated PESEL numbers
 become `<PESEL>`, and this applies to the report body and to the JSON. Endpoint
@@ -373,6 +377,8 @@ before trusting a model swap.
 | Third-party noise | `--scope` only | `DEFAULT_DENYLIST` applied before `--scope` (`--no-denylist` opt-out) | forgetting `--scope` flooded reports with analytics/ad vendors |
 | Identical A/B payloads | treated as `object` match (`+2` signal) | `SelfIdGap` penalty (`-2` signal, `-0.20` confidence) when no self-ids exist | two accounts submitting identical test data inflated false MEDIUMs |
 | Bracketed list positions | scored as a client-controlled identifier like any other | `-1` signal, `-0.15` confidence when it is the *only* evidence on a single exchange | `items[0]`/`RemoveAtIndex=0` select a position in the caller's own list, not a foreign object id |
+| First-party telemetry | analyzed like any other first-party endpoint | `DEFAULT_NOISE_PATHS` path filter (`--no-noise-filter` opt-out) | `/logging_client_events`, `/ajax/bz` ate `--max-endpoints` budget without being authorization-relevant |
+| Relay internal pv flags | each distinct flag name/value split the group | stripped from `route_key`/`object_key` before pairing | `__relay_internal__pv__*` varies per build/session, not per object |
 
 
 ## Field validation (live traffic)
@@ -381,7 +387,7 @@ Validated passively against ~243 MB of live two-account traffic (`--har` + `--co
 
 - **Stability & throughput:** Parsed and triaged the top 80 endpoint groups across 243 MB of real SPA noise with `0` parser or inference failures (`Failed: 0`).
 - **False-positive & privacy controls:** Confirmed that the deterministic cap (`cap_unproven_high`) and secret redaction hold up on live session cookies and GraphQL payloads without leaking credentials into the Markdown report.
-- **Concrete takeaways:** Live traffic exposed two high-volume noise patterns in large React/Relay apps — client telemetry endpoints (`/logging_client_events`, `/ajax/bz`) consuming `--max-endpoints` budget, and internal Relay feature flags (`__relay_internal__pv__*`) splitting identical GraphQL queries into separate groups.
+- **Concrete takeaways, fixed in 0.3.4:** Live traffic exposed two high-volume noise patterns in large React/Relay apps — client telemetry endpoints (`/logging_client_events`, `/ajax/bz`) consuming `--max-endpoints` budget, now dropped by `DEFAULT_NOISE_PATHS`; and internal Relay feature flags (`__relay_internal__pv__*`) splitting identical GraphQL queries into separate groups, now stripped before pairing.
 - **Airline VDP validation (HackerOne):** Filtered a 500-endpoint HAR down to 10 first-party endpoints (`DEFAULT_DENYLIST` dropped 59 third-party analytics/ad requests even without `--scope`), eliminating false `MEDIUM` findings on identical two-account form submissions via `SelfIdGap` and on the single-account variant of the same form (a bracketed list position with no second account to compare against) via `ListIndexOnly`.
 - **PortSwigger Web Security Academy validation:** Ran against a captured HAR from the "User ID controlled by request parameter" access-control lab (two accounts, `wiener` and `admin`, browser-driven through the lab's own web UI), confirming correct parsing and pairing of a straightforward path/query-parameter IDOR case end to end, independent of the two live bug bounty data sources above. A sanitized exchange from this run is in [`sample_report.md`](sample_report.md).
 
@@ -396,12 +402,13 @@ A full changelog of this release against the previous one lives in
 python -m unittest discover -s tests -v
 ```
 
-No model needed (32 tests). The suite pins down pairing, key building,
+No model needed (38 tests). The suite pins down pairing, key building,
 filtering, sanitization, decoding, signal scoring, verdict parsing, exit codes,
 the cap (`cap_unproven_high`, including that HPP survives it), `--scope`,
 manually supplied `--id-a`/`--id-b`, the redaction helpers, Meta/Google
-field handling, `DEFAULT_DENYLIST`, `SelfIdGap`, and the bracketed/array
-list-position discount (`ListIndexOnly`).
+field handling, `DEFAULT_DENYLIST`, `SelfIdGap`, the bracketed/array
+list-position discount (`ListIndexOnly`, including its body-id check),
+`DEFAULT_NOISE_PATHS`, and the `__relay_internal__pv__*` key stripping.
 It also locks the Modelfile few-shots against the real prompt
 shape: `test_modelfile_few_shots_match_prompt_shape` fails if a few-shot's
 contract block drifts from `scanner.OUTPUT_CONTRACT`, and
@@ -434,6 +441,16 @@ in `tests/`).
   uses a different array convention (e.g. `name.N.field`, or a plain integer
   query param for the same concept) is not covered and still scores like a
   real identifier.
+- `BODY_ID_RE` (the body-id check feeding that same discount) matches a key
+  literally containing `id`/`Id`/`ID` next to a numeric or UUID-shaped value.
+  A field named something else entirely for the same concept (`companionRef`,
+  `targetPk`) is not recognized, and the discount still applies even though a
+  real identifier may be present under an unrecognized name.
+- `DEFAULT_NOISE_PATHS` is a short, fixed list (two paths observed on one
+  SPA), the same philosophy and the same limitation as `DEFAULT_DENYLIST`: a
+  program-specific telemetry endpoint you don't recognize still gets
+  analyzed. `--no-noise-filter` exists for the inverse case - disabling it
+  entirely if it ever drops something you wanted to see.
 - Pairing by shape is a fallback, not a substitute for real object overlap.
 - `harvest_self_ids` reads identity keys from two JSON levels of `/me`-style
   responses, with a regex fallback for truncated bodies. Deeply nested tenants
@@ -566,5 +583,6 @@ batches where you only want a first pass.
 | POC cut mid-sentence | `num_predict` too low for the language | Raise `NUM_PREDICT` and the Modelfile value together. |
 | Harness precision low on a known-good model | Truth file and HARs out of sync | Regenerate both with `make_val_har.py`, never edit one alone. |
 | Report is mostly Google/Bing/Oracle/Sitecore/analytics findings | `--scope` was not given, and/or `--no-denylist` was passed | Re-run with `--scope yourtarget.com` (repeatable for multiple domains). Check the console for the `[*] Denylist dropped N request(s) ...` line. |
+| Endpoint budget burned on telemetry/logging calls | `--no-noise-filter` was passed, or the SPA uses a telemetry path not in `DEFAULT_NOISE_PATHS` | Check the console for the `[*] Noise filter dropped N ...` line; if it's absent and `--max-endpoints` fills with `/logging`-style calls, that path isn't in the fixed list yet. |
 | Findings say `no self-identifiers for either account ...` | No `/me`-style endpoint was harvested and `--id-a`/`--id-b` were not supplied | Re-run with `--id-a`/`--id-b` set to your two real test accounts' ids, so the scanner can tell "B reached A's object" from "both accounts got the same test payload". |
 | Findings say `the only client-controlled-looking field is a bracketed/array list position ...` | The single-exchange evidence is a `name[0]`/`RemoveAtIndex=0`-style position, not a path id or duplicated parameter | Confirm whether the endpoint has a global id for the item at all; if so, re-test with that id across two accounts instead of relying on this exchange alone. |

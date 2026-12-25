@@ -34,6 +34,16 @@ class Pairing(unittest.TestCase):
         self.assertNotEqual(ex("A", "https://h/notification-settings").route_key,
                             ex("A", "https://h/organization-members").route_key)
 
+    def test_relay_internal_pv_flags_do_not_split_identical_queries(self):
+        # Two sessions/builds can carry *different* pv flag names (not just
+        # different values of the same name) alongside the same real query -
+        # without stripping them, route_key's key-name list differs and the
+        # same logical endpoint splits into separate groups.
+        a = ex("A", "https://h/graphql?doc_id=9&__relay_internal__pv__FooBarrelayprovider=true")
+        b = ex("A", "https://h/graphql?doc_id=9&__relay_internal__pv__BazQuuxrelayprovider=false")
+        self.assertEqual(a.route_key, b.route_key)
+        self.assertEqual(a.object_key, b.object_key)
+
 
 def form(side, url, body):
     req = {"method": "POST", "url": url, "headers": [], "queryString": [
@@ -104,6 +114,34 @@ class Denylist(unittest.TestCase):
         self.assertIsNotNone(ex("A", "https://www.googletagmanager.com/gtag/js?id=1"))
 
 
+class NoiseFilter(unittest.TestCase):
+    """DEFAULT_NOISE_PATHS: first-party telemetry paths, dropped by default -
+    a host-based DENYLIST entry can't reach these since they live on the
+    target's own domain."""
+
+    def tearDown(self):
+        s.NOISE_PATHS.clear()
+        s.NOISE_HITS.clear()
+
+    def test_known_telemetry_path_is_dropped_by_default(self):
+        s.NOISE_PATHS.update(s.DEFAULT_NOISE_PATHS)
+        self.assertIsNone(ex("A", "https://h/logging_client_events?x=1"))
+        self.assertIsNone(ex("A", "https://h/ajax/bz?y=2"))
+
+    def test_noise_filter_counts_hits(self):
+        s.NOISE_PATHS.update(s.DEFAULT_NOISE_PATHS)
+        ex("A", "https://h/logging_client_events?x=1")
+        ex("A", "https://h/logging_client_events?x=2")
+        self.assertEqual(s.NOISE_HITS["/logging_client_events"], 2)
+
+    def test_does_not_touch_the_actual_target(self):
+        s.NOISE_PATHS.update(s.DEFAULT_NOISE_PATHS)
+        self.assertIsNotNone(ex("A", "https://h/sys/Member/SendROTP"))
+
+    def test_noise_filter_is_off_by_default_module_state(self):
+        self.assertIsNotNone(ex("A", "https://h/logging_client_events?x=1"))
+
+
 class SelfIdGap(unittest.TestCase):
     """Byte-identical A/B payloads with no harvested self_ids prove reuse of a
     test payload, not cross-account access - see CHANGELOG for the VDP's
@@ -153,6 +191,13 @@ class ListIndexOnly(unittest.TestCase):
         exchange = form("A", "https://h/sys/profile/8842/items",
                         "RemoveAtIndex=0&CompanionList[0].FirstName=Test")
         group = s.Group([exchange], "single")
+        s.compute_signals(group)
+        self.assertFalse(any(note.startswith("the only client-controlled-looking field")
+                             for note in group.notes))
+
+    def test_note_absent_when_a_real_body_id_is_also_present(self):
+        group = self._single("OperationsMade=Add&RemoveAtIndex=0"
+                             "&CompanionList[0].FirstName=Test&CompanionId=8842")
         s.compute_signals(group)
         self.assertFalse(any(note.startswith("the only client-controlled-looking field")
                              for note in group.notes))

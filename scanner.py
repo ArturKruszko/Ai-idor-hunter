@@ -39,7 +39,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import requests
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "idor-hunter"
@@ -48,6 +48,17 @@ IGNORED_EXTENSIONS = (
     ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
     ".woff", ".woff2", ".ico", ".ttf", ".otf", ".map", ".mp4", ".webm",
 )
+
+# First-party telemetry/client-logging paths. Unlike DEFAULT_DENYLIST (a host
+# allow/deny decision) these live on the target's own domain, so no host-based
+# rule can drop them - seen eating into --max-endpoints budget on a large
+# React/Relay SPA during live validation.
+DEFAULT_NOISE_PATHS = {
+    "/logging_client_events", "/ajax/bz",
+}
+# Filled from DEFAULT_NOISE_PATHS unless --no-noise-filter is given.
+NOISE_PATHS: set[str] = set()
+NOISE_HITS: dict[str, int] = defaultdict(int)
 
 IGNORED_METHODS = {"OPTIONS", "HEAD"}
 
@@ -127,6 +138,14 @@ SELF_RE = re.compile(r"/(?:me|current|self)(?:/|$)|\bviewer\b", re.I)
 # client-controlled identifier purely because of the bracket syntax.
 LIST_INDEX_RE = re.compile(r"[A-Za-z_]+\[\d+\]\.|\bRemoveAtIndex=\d+")
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]{2,}")
+# A numeric/UUID value under a key that looks like an object id, in a JSON
+# body or a form-encoded field (e.g. "companionId": 42, CompanionId=42). Path
+# segments already get this via ID_SEGMENT; plenty of modern APIs pass the id
+# in the body of a POST/PATCH instead, which ID_SEGMENT alone cannot see.
+BODY_ID_RE = re.compile(
+    r'"[A-Za-z_]*[Ii]d"\s*:\s*"?(?:[0-9]{2,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,})"?'
+    r'|\b[A-Za-z_]*[Ii]d=(?:[0-9]{2,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,})\b'
+)
 STATUS_RE = re.compile(r"^HTTP/1\.1 (\d{3})")
 DIGITS_11 = re.compile(r"(?<!\d)\d{11}(?!\d)")
 
@@ -377,7 +396,13 @@ def build_keys(method: str, path: str, query_pairs: list[tuple[str, str]], body:
     """
     path = re.sub(r"/u/\d+/", "/u/0/", path)          # Google account index
     rpc = ",".join(v for k, v in query_pairs if k == "rpcids")
-    query_pairs = [(k, v) for k, v in query_pairs if k not in VOLATILE_QUERY]
+    # __relay_internal__pv__<FeatureName>relayprovider carries a per-build/per-
+    # feature-flag suffix in the *name itself*, not just the value, so it can't
+    # be listed in VOLATILE_QUERY (an exact-name set). Two otherwise-identical
+    # GraphQL requests were splitting into separate groups purely because of
+    # this internal flag, in both route_key and object_key.
+    query_pairs = [(k, v) for k, v in query_pairs
+                   if k not in VOLATILE_QUERY and not k.startswith("__relay_internal__pv__")]
     if form:
         fields = dict(form)
         operation = fields.get("fb_api_req_friendly_name") or fields.get("doc_id") or rpc
@@ -419,6 +444,11 @@ def build_exchange(entry: dict, side: str) -> Exchange | None:
 
     path = url.split("?")[0]
     if path.lower().endswith(IGNORED_EXTENSIONS):
+        return None
+
+    real_path = urlsplit(url).path
+    if NOISE_PATHS and any(noise in real_path for noise in NOISE_PATHS):
+        NOISE_HITS[real_path] += 1
         return None
 
     form = form_fields(req)
@@ -597,11 +627,14 @@ def compute_signals(group: Group) -> None:
             notes.append("state-changing method")
             score += 1
         path_has_id = bool(ID_SEGMENT.search(urlsplit(only.endpoint.partition(" ")[2]).path))
-        if not repeated and not path_has_id and LIST_INDEX_RE.search(only.raw_request):
+        body_text = only.raw_request.partition("\n")[2].partition("\n\n")[2]
+        body_has_id = bool(BODY_ID_RE.search(body_text))
+        if not repeated and not path_has_id and not body_has_id and LIST_INDEX_RE.search(only.raw_request):
             # Only penalize when this is the lone piece of evidence - a
             # duplicated parameter (HPP) is proof regardless, and a numeric/
-            # UUID path id alongside the bracket field is still worth flagging
-            # at face value.
+            # UUID id alongside the bracket field - whether in the path or in
+            # the request body (e.g. a JSON "companionId": 42 next to a
+            # CompanionList[0] field) - is still worth flagging at face value.
             score -= 1
             notes.append("the only client-controlled-looking field is a bracketed/array list "
                          "position (e.g. items[0], RemoveAtIndex) - this usually selects a "
@@ -1013,6 +1046,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Do not drop known third-party analytics/ad/marketing hosts "
                              "(see DEFAULT_DENYLIST); an explicit --scope entry for such a "
                              "host already overrides the denylist without this flag")
+    parser.add_argument("--no-noise-filter", action="store_true",
+                        help="Do not drop known first-party telemetry paths "
+                             "(see DEFAULT_NOISE_PATHS), e.g. client-event logging "
+                             "endpoints that consume --max-endpoints budget without "
+                             "being authorization-relevant")
     args = parser.parse_args(argv)
 
     if args.compare and not args.compare.is_file():
@@ -1037,6 +1075,10 @@ def main(argv: list[str] | None = None) -> int:
     DENYLIST_HITS.clear()
     if not args.no_denylist:
         DENYLIST.update(DEFAULT_DENYLIST)
+    NOISE_PATHS.clear()
+    NOISE_HITS.clear()
+    if not args.no_noise_filter:
+        NOISE_PATHS.update(DEFAULT_NOISE_PATHS)
     shared = shared_ids(args.id_a, args.id_b)
     if shared:
         print(f"[!] --id-a and --id-b share identifier(s) {shared}: the cross-account "
@@ -1077,6 +1119,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[*] Denylist dropped {sum(DENYLIST_HITS.values())} request(s) to known "
               f"third-party hosts (top: {summary}). Use --scope to pull one back in, or "
               "--no-denylist to disable this filter.")
+
+    if NOISE_HITS:
+        top = sorted(NOISE_HITS.items(), key=lambda item: -item[1])[:8]
+        summary = ", ".join(f"{path} x{count}" for path, count in top)
+        print(f"[*] Noise filter dropped {sum(NOISE_HITS.values())} first-party telemetry "
+              f"request(s) (top: {summary}). Use --no-noise-filter to disable this.")
 
     if args.only_different:
         before = len(groups)

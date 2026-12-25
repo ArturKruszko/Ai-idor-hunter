@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.3.4] - 2026-12-25
+
+Prompted by the earlier live-traffic validation against the Meta Bug Bounty
+program: two high-volume noise patterns in large React/Relay SPAs were
+observed and documented, but never actually fixed in code. Also closes a gap
+found while reviewing 0.3.3: the bracket/array-index discount only looked
+for a real object id in the URL path, not in the request body, where plenty
+of modern APIs put it instead.
+
+### Added
+
+- `scanner.py`: `DEFAULT_NOISE_PATHS` plus a path-based filter in
+  `build_exchange()` - drops first-party client-telemetry endpoints
+  (`/logging_client_events`, `/ajax/bz`) that were consuming
+  `--max-endpoints` budget without being authorization-relevant. Unlike
+  `DEFAULT_DENYLIST` (a host-based rule) this matches on path, since
+  telemetry endpoints live on the target's own domain and no host rule can
+  reach them. `NOISE_HITS` counts drops and `main()` prints a one-line
+  summary, same shape as the denylist one; `--no-noise-filter` disables it.
+- `scanner.py`: `build_keys()` now strips any query parameter whose *name*
+  starts with `__relay_internal__pv__` before computing `route_key` and
+  `object_key`. These internal Relay feature flags carry a per-build,
+  per-feature suffix in the name itself (not just the value), so they
+  couldn't be listed in `VOLATILE_QUERY` (an exact-name set); left alone,
+  they split otherwise-identical GraphQL queries into separate groups.
+- `scanner.py`: `BODY_ID_RE` - a numeric/UUID value under an id-looking key
+  in a JSON or form-encoded request body (`"companionId": 42`,
+  `CompanionId=8842`). The bracket/array-index discount (`LIST_INDEX_RE`,
+  0.3.3) only checked the URL path for a real object id; a request with the
+  bracket field *and* a real id in the body was still getting discounted as
+  if the bracket were the only evidence. The check now looks at both.
+- `tests/test_scanner.py`: 6 new tests - `NoiseFilter` (default-on, hit
+  counting, doesn't touch the real target, off-by-default module state),
+  one `Pairing` test for the Relay-flag fix, one `ListIndexOnly` test for
+  the body-id fix. 38 tests total, up from 32 in 0.3.3.
+
 ## [0.3.3] - 2026-12-25
 
 A follow-up to 0.3.2, prompted by a closer look at the same VDP run: the
@@ -267,9 +303,3 @@ two-account pairing, deterministic signals, local LLM via Ollama, dataset
 generator for future fine-tuning) but did not run end-to-end: the dataset
 generator raised an exception on import, and the scanner's preflight check
 could not recognize a correctly registered model.
-
-[Unreleased]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.3.3...HEAD
-[0.3.3]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.3.2...v0.3.3
-[0.3.2]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.3.0...v0.3.2
-[0.3.0]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.1.0...v0.2.0
