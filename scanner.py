@@ -39,7 +39,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import requests
 
-__version__ = "0.3.0"
+__version__ = "0.3.2"
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "idor-hunter"

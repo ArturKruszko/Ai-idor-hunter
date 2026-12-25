@@ -1,6 +1,6 @@
 # Ai-idor-hunter
 
-**Version: 0.3.1 (pre-release)** — see CHANGELOG.md. Validated against a synthetic two-account harness (`tests/make_val_har.py`), one PortSwigger lab run, and ~243 MB of live two-account traffic from the Meta Bug Bounty program. Expect behavior to change before `1.0.0`.
+**Version: 0.3.2 (pre-release)** - see CHANGELOG.md. Validated against a synthetic two-account harness (`tests/make_val_har.py`), one PortSwigger lab run, ~243 MB of live two-account traffic from the Meta Bug Bounty program, and a 500-endpoint airline VDP run on HackerOne. Expect behavior to change before `1.0.0`.
 
 Passive HAR analyzer for IDOR and broken access control triage.
 
@@ -358,7 +358,10 @@ before trusting a model swap.
 | Ordering | HAR order | signal, pairing, method | the tail of the session was cut |
 | Unproven HIGH | model's own restraint | capped to MEDIUM in code, visibly | a 7B doesn't reliably self-limit |
 | PII in reports | none | e-mail and PESEL redaction in body and JSON | required for Hack CERT, good practice generally |
-| Meta/Google traffic | generic GraphQL/JSON assumed | form-GraphQL and `batchexecute` handled explicitly | validated on 243 MB live Meta GraphQL/REST traffic (`Failed: 0`); `batchexecute` tested on synthetic fixtures so far |
+| Meta/Google traffic | generic GraphQL/JSON assumed | form-GraphQL and `batchexecute` handled explicitly | validated on 243 MB live Meta GraphQL/REST traffic (`Failed: 0`); `batchexecute` tested on synthetic fixtures so far | 
+| Third-party noise | `--scope` only | `DEFAULT_DENYLIST` applied before `--scope` (`--no-denylist` opt-out) | forgetting `--scope` flooded reports with analytics/ad vendors |
+| Identical A/B payloads | treated as `object` match (`+2` signal) | `SelfIdGap` penalty (`-2` signal, `-0.20` confidence) when no self-ids exist | two accounts submitting identical test data inflated false MEDIUMs |
+
 
 ## Field validation (live traffic)
 
@@ -367,6 +370,7 @@ Validated passively against ~243 MB of live two-account traffic (`--har` + `--co
 - **Stability & throughput:** Parsed and triaged the top 80 endpoint groups across 243 MB of real SPA noise with `0` parser or inference failures (`Failed: 0`).
 - **False-positive & privacy controls:** Confirmed that the deterministic cap (`cap_unproven_high`) and secret redaction hold up on live session cookies and GraphQL payloads without leaking credentials into the Markdown report.
 - **Concrete takeaways for v0.4.0:** Live traffic exposed two high-volume noise patterns in large React/Relay apps — client telemetry endpoints (`/logging_client_events`, `/ajax/bz`) consuming `--max-endpoints` budget, and internal Relay feature flags (`__relay_internal__pv__*`) splitting identical GraphQL queries into separate groups.
+- **Airline VDP validation (HackerOne):** Filtered a 500-endpoint HAR down to 10 first-party endpoints (`DEFAULT_DENYLIST` dropped 59 third-party analytics/ad requests even without `--scope`), eliminating false `MEDIUM` findings on identical form submissions via `SelfIdGap`.
 
 A full changelog of this release against the previous one lives in
 [CHANGELOG.md](CHANGELOG.md).
@@ -379,11 +383,12 @@ A full changelog of this release against the previous one lives in
 python -m unittest discover -s tests -v
 ```
 
-No model needed (20 tests). The suite pins down pairing, key building,
+No model needed (28 tests). The suite pins down pairing, key building,
 filtering, sanitization, decoding, signal scoring, verdict parsing, exit codes,
 the cap (`cap_unproven_high`, including that HPP survives it), `--scope`,
-manually supplied `--id-a`/`--id-b`, the redaction helpers, and Meta/Google
-field handling. It also locks the Modelfile few-shots against the real prompt
+manually supplied `--id-a`/`--id-b`, the redaction helpers, Meta/Google
+field handling, `DEFAULT_DENYLIST`, and `SelfIdGap`.
+It also locks the Modelfile few-shots against the real prompt
 shape: `test_modelfile_few_shots_match_prompt_shape` fails if a few-shot's
 contract block drifts from `scanner.OUTPUT_CONTRACT`, and
 `test_modelfile_token_budget` fails if the few-shot history grows enough to

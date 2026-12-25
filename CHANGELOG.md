@@ -1,13 +1,8 @@
 # Changelog
 
-All notable changes to Ai-idor-hunter are documented here.
-Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-Versioning follows [SemVer](https://semver.org): `0.x.y` means the tool is
-still changing and should not be relied on for production triage yet.
+## [0.3.2] - 2026-12-25
 
-## [Unreleased]
-
-Prompted by a real run against an airline VDP (Aegean Airlines, `en.aegeanair.com`):
+Prompted by a real run against a public airline VDP on HackerOne:
 a 500-endpoint HAR produced 12 MEDIUM findings, of which only 2 touched
 first-party infrastructure at all, and both of those turned out to share one
 root cause below. The other 10 were third-party analytics/ad vendors that
@@ -21,7 +16,7 @@ were never in the program's scope to begin with.
   Insight, Sitecore Cloud, Hotjar/Clarity/FullStory/Mouseflow, and a few
   more). Applied in `in_scope()` *before* `--scope`, so it works even when a
   researcher forgets `--scope` entirely - which is what happened in the
-  Aegean run: `--scope` was never passed, and 10 of the 12 "findings" were
+  VDP test run: `--scope` was never passed, and 10 of the 12 "findings" were
   Google/Bing/Oracle/Decibel/Sitecore traffic the scanner should never have
   analyzed as a target. An explicit `--scope` entry for a denylisted host
   still overrides the denylist (the researcher said so on purpose); `--no-denylist`
@@ -31,11 +26,11 @@ were never in the program's scope to begin with.
   account (...)`, fires when a pair is matched as `object` purely because
   **both accounts sent byte-identical request bodies**, with no `/me`-style
   self-id harvested and no `--id-a`/`--id-b` supplied. This is exactly what
-  the Aegean `SendROTP` and `TravellingCompanion` findings looked like: a
-  tester fills the same placeholder name/DOB into both accounts' forms (or
-  an enrollment-flow token is not account-bound at all), so the two requests
-  are identical for a reason that has nothing to do with authorization. The
-  object match alone used to be enough to earn `+2` signal and feed into the
+  the VDP's two form endpoints (an OTP request and a profile companion form)
+  looked like: a tester fills the same placeholder name/DOB into both accounts'
+  forms (or an enrollment-flow token is not account-bound at all), so the two
+  requests are identical for a reason that has nothing to do with authorization.
+  The object match alone used to be enough to earn `+2` signal and feed into the
   `match == "object"` cap-bypass path indirectly via score; it is now also
   `-2` signal and `-0.20` confidence, and the gap is surfaced in the report
   instead of silently inflating a MEDIUM. Supplying real `--id-a`/`--id-b`
@@ -51,7 +46,7 @@ were never in the program's scope to begin with.
 
 The model layer was not the problem here - it was told exactly what it was
 given (identical bodies, no ownership signal) and said so in its own
-`MECHANISM` text for the SendROTP finding. The signal layer was silent about
+`MECHANISM` text for the OTP endpoint finding. The signal layer was silent about
 the gap, and the parser was never told about the third-party hosts at all.
 Both are deterministic-layer fixes, consistent with the project's existing
 design split (`scanner.py` measures, the model interprets).
