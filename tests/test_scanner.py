@@ -96,7 +96,7 @@ class Denylist(unittest.TestCase):
 
     def test_denylist_does_not_touch_the_actual_target(self):
         s.DENYLIST.update(s.DEFAULT_DENYLIST)
-        self.assertIsNotNone(ex("A", "https://en.aegeanair.com/sys/Member/SendROTP"))
+        self.assertIsNotNone(ex("A", "https://h/sys/Member/SendROTP"))
 
     def test_denylist_is_off_by_default_module_state(self):
         """Mirrors --no-denylist / unit tests that never call main(): an empty
@@ -106,8 +106,8 @@ class Denylist(unittest.TestCase):
 
 class SelfIdGap(unittest.TestCase):
     """Byte-identical A/B payloads with no harvested self_ids prove reuse of a
-    test payload, not cross-account access - see CHANGELOG for the Aegean
-    SendROTP/TravellingCompanion case this is modeled on."""
+    test payload, not cross-account access - see CHANGELOG for the VDP's
+    OTP/profile-companion case this is modeled on."""
 
     def test_identical_payload_without_self_ids_is_flagged(self):
         a, b = ex("A", "https://h/sys/send-otp"), ex("B", "https://h/sys/send-otp")
@@ -130,6 +130,47 @@ class SelfIdGap(unittest.TestCase):
         group = s.Group([a, b], "object")
         s.compute_signals(group)
         self.assertFalse(any(note.startswith("no self-identifiers") for note in group.notes))
+
+
+class ListIndexOnly(unittest.TestCase):
+    """A bracketed/array list position (items[0], RemoveAtIndex=0) on a
+    single-account exchange is a position in the caller's own session-scoped
+    list, not a foreign object id - see CHANGELOG for the profile-form
+    finding this is modeled on."""
+
+    def _single(self, body):
+        exchange = form("A", "https://h/sys/profile/items", body)
+        return s.Group([exchange], "single")
+
+    def test_bracket_field_alone_is_flagged_and_discounted(self):
+        group = self._single("OperationsMade=Add&RemoveAtIndex=0&CompanionList[0].FirstName=Test")
+        s.compute_signals(group)
+        self.assertTrue(any(note.startswith("the only client-controlled-looking field")
+                            for note in group.notes))
+        self.assertLess(s.derived_confidence(group), 0.45)
+
+    def test_note_absent_when_a_real_path_id_is_also_present(self):
+        exchange = form("A", "https://h/sys/profile/8842/items",
+                        "RemoveAtIndex=0&CompanionList[0].FirstName=Test")
+        group = s.Group([exchange], "single")
+        s.compute_signals(group)
+        self.assertFalse(any(note.startswith("the only client-controlled-looking field")
+                             for note in group.notes))
+
+    def test_note_absent_without_bracket_syntax(self):
+        group = self._single("OperationsMade=Add&FirstName=Test")
+        s.compute_signals(group)
+        self.assertFalse(any(note.startswith("the only client-controlled-looking field")
+                             for note in group.notes))
+
+    def test_hpp_still_wins_over_bracket_note(self):
+        exchange = form("A", "https://h/sys/profile/items?u=1&u=2",
+                        "CompanionList[0].FirstName=Test")
+        group = s.Group([exchange], "single")
+        s.compute_signals(group)
+        self.assertFalse(any(note.startswith("the only client-controlled-looking field")
+                             for note in group.notes))
+        self.assertTrue(any(note.startswith("duplicated parameter") for note in group.notes))
 
 
 class Safety(unittest.TestCase):

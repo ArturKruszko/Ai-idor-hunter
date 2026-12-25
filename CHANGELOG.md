@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.3] - 2026-12-25
+
+A follow-up to 0.3.2, prompted by a closer look at the same VDP run: the
+profile companion form has a single-account variant of the finding
+`SelfIdGap` already covers, where the only "identifier" in the request is a
+bracketed list position rather than anything self-id-based can catch.
+
+### Added
+
+- `scanner.py`: `LIST_INDEX_RE` plus a `compute_signals` check for
+  single-exchange groups - when the *only* client-controlled-looking field is
+  a bracketed/array list position (`items[0].field`, `RemoveAtIndex=0`) and
+  no numeric/UUID id is present anywhere else in the path, that is a position
+  inside the caller's own session-scoped list, not a global object id. A lone
+  POST with no second account to compare against was being scored MEDIUM
+  purely because of the bracket syntax. `-1` signal, `-0.15` confidence, and
+  an explicit note instead of silence. A duplicated parameter (HPP) or a real
+  path id next to the bracket field still counts at face value - this only
+  discounts the case where the bracket is the *sole* evidence.
+- `tests/test_scanner.py`: 4 new tests (`ListIndexOnly`: bracket-only field is
+  flagged and discounted, the note is absent with a real path id or without
+  bracket syntax, HPP still wins over it). 32 tests total, up from 28 in 0.3.2.
+
 ## [0.3.2] - 2026-12-25
 
 Prompted by a real run against a public airline VDP on HackerOne:
@@ -245,6 +268,8 @@ generator for future fine-tuning) but did not run end-to-end: the dataset
 generator raised an exception on import, and the scanner's preflight check
 could not recognize a correctly registered model.
 
-[Unreleased]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.3.0...v0.3.2
 [0.3.0]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ArturKruszko/Ai-idor-hunter/compare/v0.1.0...v0.2.0

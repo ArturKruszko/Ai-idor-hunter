@@ -39,7 +39,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import requests
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "idor-hunter"
@@ -120,6 +120,12 @@ ID_SEGMENT = re.compile(
 )
 # Endpoints that answer with the caller's own identity.
 SELF_RE = re.compile(r"/(?:me|current|self)(?:/|$)|\bviewer\b", re.I)
+# A bracketed/array field name (items[0].field) or a RemoveAtIndex=N style
+# key: a *position* within the caller's own session-scoped list, not a global
+# object id. Seen on a real VDP's profile-form endpoint, where a single-
+# account POST with no second account to compare against was scored as a
+# client-controlled identifier purely because of the bracket syntax.
+LIST_INDEX_RE = re.compile(r"[A-Za-z_]+\[\d+\]\.|\bRemoveAtIndex=\d+")
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]{2,}")
 STATUS_RE = re.compile(r"^HTTP/1\.1 (\d{3})")
 DIGITS_11 = re.compile(r"(?<!\d)\d{11}(?!\d)")
@@ -590,6 +596,18 @@ def compute_signals(group: Group) -> None:
         if only.method in METHOD_PRIORITY:
             notes.append("state-changing method")
             score += 1
+        path_has_id = bool(ID_SEGMENT.search(urlsplit(only.endpoint.partition(" ")[2]).path))
+        if not repeated and not path_has_id and LIST_INDEX_RE.search(only.raw_request):
+            # Only penalize when this is the lone piece of evidence - a
+            # duplicated parameter (HPP) is proof regardless, and a numeric/
+            # UUID path id alongside the bracket field is still worth flagging
+            # at face value.
+            score -= 1
+            notes.append("the only client-controlled-looking field is a bracketed/array list "
+                         "position (e.g. items[0], RemoveAtIndex) - this usually selects a "
+                         "position in the caller's own session-scoped list, not a foreign "
+                         "object id; confirm a global id exists before treating it as "
+                         "IDOR-capable")
         group.signal = score
         group.notes = notes
         return
@@ -683,6 +701,9 @@ def derived_confidence(group: Group) -> float:
         value -= 0.10
     if any(note.startswith("no self-identifiers") for note in group.notes):
         value -= 0.20
+    if any(note.startswith("the only client-controlled-looking field is a bracketed")
+           for note in group.notes):
+        value -= 0.15
     return round(max(0.05, min(0.95, value)), 2)
 
 

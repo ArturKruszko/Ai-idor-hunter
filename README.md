@@ -1,6 +1,6 @@
 # Ai-idor-hunter
 
-**Version: 0.3.2 (pre-release)** - see CHANGELOG.md. Validated against a synthetic two-account harness (`tests/make_val_har.py`), one PortSwigger lab run, ~243 MB of live two-account traffic from the Meta Bug Bounty program, and a 500-endpoint airline VDP run on HackerOne. Expect behavior to change before `1.0.0`.
+**Version: 0.3.3 (pre-release)** - see CHANGELOG.md. Validated against a synthetic two-account harness (`tests/make_val_har.py`), one PortSwigger lab run, ~243 MB of live two-account traffic from the Meta Bug Bounty program, and a 500-endpoint airline VDP run on HackerOne. Expect behavior to change before `1.0.0`.
 
 Passive HAR analyzer for IDOR and broken access control triage.
 
@@ -233,6 +233,15 @@ no harvested identifier proving B reached something of A's rather than
 reusing the same test input. Confidence is lowered accordingly. Re-run with
 `--id-a`/`--id-b` before trusting it either way.
 
+A note reading `the only client-controlled-looking field is a bracketed/array
+list position (...)` means the single exchange's sole "identifier" is
+something like `items[0]` or `RemoveAtIndex=0` - a position inside the
+caller's *own* session-scoped list, not an object id someone else's account
+could be substituted into. It is not dismissed automatically (a backend
+could still resolve that position against the wrong account), but confidence
+is lowered and the report says so explicitly instead of treating the bracket
+syntax as if it were a foreign id.
+
 **Redaction.** E-mail addresses become `v***@domain`, validated PESEL numbers
 become `<PESEL>`, and this applies to the report body and to the JSON. Endpoint
 headings stay raw so the URL is still pasteable into Burp. There is no opt-out
@@ -262,9 +271,11 @@ activity but only inside your workspace, a single exchange with no second accoun
 (capped to MEDIUM), a pair where both accounts requested their own id
 (`Pairing: route`, nothing proven), third-party analytics/ad/marketing hosts
 that were never in the program's own scope (`DEFAULT_DENYLIST` drops the
-common ones; `--scope` is still the real boundary), and two accounts
+common ones; `--scope` is still the real boundary), two accounts
 submitting byte-identical test data to the same form with no harvested
-self-ids (`no self-identifiers for either account ...` - supply `--id-a`/`--id-b`).
+self-ids (`no self-identifiers for either account ...` - supply `--id-a`/`--id-b`),
+and a single-account write whose only "identifier" is a bracketed list
+position (`items[0]`, `RemoveAtIndex=0`) rather than a global object id.
 
 ---
 
@@ -361,6 +372,7 @@ before trusting a model swap.
 | Meta/Google traffic | generic GraphQL/JSON assumed | form-GraphQL and `batchexecute` handled explicitly | validated on 243 MB live Meta GraphQL/REST traffic (`Failed: 0`); `batchexecute` tested on synthetic fixtures so far | 
 | Third-party noise | `--scope` only | `DEFAULT_DENYLIST` applied before `--scope` (`--no-denylist` opt-out) | forgetting `--scope` flooded reports with analytics/ad vendors |
 | Identical A/B payloads | treated as `object` match (`+2` signal) | `SelfIdGap` penalty (`-2` signal, `-0.20` confidence) when no self-ids exist | two accounts submitting identical test data inflated false MEDIUMs |
+| Bracketed list positions | scored as a client-controlled identifier like any other | `-1` signal, `-0.15` confidence when it is the *only* evidence on a single exchange | `items[0]`/`RemoveAtIndex=0` select a position in the caller's own list, not a foreign object id |
 
 
 ## Field validation (live traffic)
@@ -369,8 +381,9 @@ Validated passively against ~243 MB of live two-account traffic (`--har` + `--co
 
 - **Stability & throughput:** Parsed and triaged the top 80 endpoint groups across 243 MB of real SPA noise with `0` parser or inference failures (`Failed: 0`).
 - **False-positive & privacy controls:** Confirmed that the deterministic cap (`cap_unproven_high`) and secret redaction hold up on live session cookies and GraphQL payloads without leaking credentials into the Markdown report.
-- **Concrete takeaways for v0.4.0:** Live traffic exposed two high-volume noise patterns in large React/Relay apps — client telemetry endpoints (`/logging_client_events`, `/ajax/bz`) consuming `--max-endpoints` budget, and internal Relay feature flags (`__relay_internal__pv__*`) splitting identical GraphQL queries into separate groups.
-- **Airline VDP validation (HackerOne):** Filtered a 500-endpoint HAR down to 10 first-party endpoints (`DEFAULT_DENYLIST` dropped 59 third-party analytics/ad requests even without `--scope`), eliminating false `MEDIUM` findings on identical form submissions via `SelfIdGap`.
+- **Concrete takeaways:** Live traffic exposed two high-volume noise patterns in large React/Relay apps — client telemetry endpoints (`/logging_client_events`, `/ajax/bz`) consuming `--max-endpoints` budget, and internal Relay feature flags (`__relay_internal__pv__*`) splitting identical GraphQL queries into separate groups.
+- **Airline VDP validation (HackerOne):** Filtered a 500-endpoint HAR down to 10 first-party endpoints (`DEFAULT_DENYLIST` dropped 59 third-party analytics/ad requests even without `--scope`), eliminating false `MEDIUM` findings on identical two-account form submissions via `SelfIdGap` and on the single-account variant of the same form (a bracketed list position with no second account to compare against) via `ListIndexOnly`.
+- **PortSwigger Web Security Academy validation:** Ran against a captured HAR from the "User ID controlled by request parameter" access-control lab (two accounts, `wiener` and `admin`, browser-driven through the lab's own web UI), confirming correct parsing and pairing of a straightforward path/query-parameter IDOR case end to end, independent of the two live bug bounty data sources above. A sanitized exchange from this run is in [`sample_report.md`](sample_report.md).
 
 A full changelog of this release against the previous one lives in
 [CHANGELOG.md](CHANGELOG.md).
@@ -383,11 +396,12 @@ A full changelog of this release against the previous one lives in
 python -m unittest discover -s tests -v
 ```
 
-No model needed (28 tests). The suite pins down pairing, key building,
+No model needed (32 tests). The suite pins down pairing, key building,
 filtering, sanitization, decoding, signal scoring, verdict parsing, exit codes,
 the cap (`cap_unproven_high`, including that HPP survives it), `--scope`,
 manually supplied `--id-a`/`--id-b`, the redaction helpers, Meta/Google
-field handling, `DEFAULT_DENYLIST`, and `SelfIdGap`.
+field handling, `DEFAULT_DENYLIST`, `SelfIdGap`, and the bracketed/array
+list-position discount (`ListIndexOnly`).
 It also locks the Modelfile few-shots against the real prompt
 shape: `test_modelfile_few_shots_match_prompt_shape` fails if a few-shot's
 contract block drifts from `scanner.OUTPUT_CONTRACT`, and
@@ -415,6 +429,11 @@ in `tests/`).
   bodies. A tester who varies the placeholder data slightly between accounts
   (different fake first name, say) defeats the heuristic and gets the old
   behavior - this is a floor, not a guarantee.
+- The bracketed/array list-position discount (`LIST_INDEX_RE`) recognizes
+  `name[N].field` and `RemoveAtIndex=N` shapes specifically. A backend that
+  uses a different array convention (e.g. `name.N.field`, or a plain integer
+  query param for the same concept) is not covered and still scores like a
+  real identifier.
 - Pairing by shape is a fallback, not a substitute for real object overlap.
 - `harvest_self_ids` reads identity keys from two JSON levels of `/me`-style
   responses, with a regex fallback for truncated bodies. Deeply nested tenants
@@ -548,3 +567,4 @@ batches where you only want a first pass.
 | Harness precision low on a known-good model | Truth file and HARs out of sync | Regenerate both with `make_val_har.py`, never edit one alone. |
 | Report is mostly Google/Bing/Oracle/Sitecore/analytics findings | `--scope` was not given, and/or `--no-denylist` was passed | Re-run with `--scope yourtarget.com` (repeatable for multiple domains). Check the console for the `[*] Denylist dropped N request(s) ...` line. |
 | Findings say `no self-identifiers for either account ...` | No `/me`-style endpoint was harvested and `--id-a`/`--id-b` were not supplied | Re-run with `--id-a`/`--id-b` set to your two real test accounts' ids, so the scanner can tell "B reached A's object" from "both accounts got the same test payload". |
+| Findings say `the only client-controlled-looking field is a bracketed/array list position ...` | The single-exchange evidence is a `name[0]`/`RemoveAtIndex=0`-style position, not a path id or duplicated parameter | Confirm whether the endpoint has a global id for the item at all; if so, re-test with that id across two accounts instead of relying on this exchange alone. |
