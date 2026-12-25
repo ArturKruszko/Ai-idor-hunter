@@ -7,7 +7,54 @@ still changing and should not be relied on for production triage yet.
 
 ## [Unreleased]
 
-- `--no-redact` for reports that need the raw PII.
+Prompted by a real run against an airline VDP (Aegean Airlines, `en.aegeanair.com`):
+a 500-endpoint HAR produced 12 MEDIUM findings, of which only 2 touched
+first-party infrastructure at all, and both of those turned out to share one
+root cause below. The other 10 were third-party analytics/ad vendors that
+were never in the program's scope to begin with.
+
+### Added
+
+- `scanner.py`: `DEFAULT_DENYLIST`, a built-in list of common third-party
+  analytics/marketing/ad hosts (Google tag manager/analytics/ads, Bing ads,
+  Meta, TikTok, LinkedIn, Pinterest, Criteo, Oracle Infinity, Decibel
+  Insight, Sitecore Cloud, Hotjar/Clarity/FullStory/Mouseflow, and a few
+  more). Applied in `in_scope()` *before* `--scope`, so it works even when a
+  researcher forgets `--scope` entirely - which is what happened in the
+  Aegean run: `--scope` was never passed, and 10 of the 12 "findings" were
+  Google/Bing/Oracle/Decibel/Sitecore traffic the scanner should never have
+  analyzed as a target. An explicit `--scope` entry for a denylisted host
+  still overrides the denylist (the researcher said so on purpose); `--no-denylist`
+  disables it outright. `DENYLIST_HITS` counts what got dropped and `main()`
+  prints a one-line summary (top hosts, with counts) instead of staying silent.
+- `scanner.py`: a new `compute_signals` note, `no self-identifiers for either
+  account (...)`, fires when a pair is matched as `object` purely because
+  **both accounts sent byte-identical request bodies**, with no `/me`-style
+  self-id harvested and no `--id-a`/`--id-b` supplied. This is exactly what
+  the Aegean `SendROTP` and `TravellingCompanion` findings looked like: a
+  tester fills the same placeholder name/DOB into both accounts' forms (or
+  an enrollment-flow token is not account-bound at all), so the two requests
+  are identical for a reason that has nothing to do with authorization. The
+  object match alone used to be enough to earn `+2` signal and feed into the
+  `match == "object"` cap-bypass path indirectly via score; it is now also
+  `-2` signal and `-0.20` confidence, and the gap is surfaced in the report
+  instead of silently inflating a MEDIUM. Supplying real `--id-a`/`--id-b`
+  (or a `/me`-style endpoint) removes the note, because then the scanner can
+  actually tell "B requested A's object" from "both typed the same test data".
+- `tests/test_scanner.py`: 8 new tests (`Denylist`: default-on, hit counting,
+  `--scope` override, doesn't touch the real target, off-by-default module
+  state for tests that bypass `main()`; `SelfIdGap`: note fires on identical
+  payload with no self_ids, is absent once self_ids or differing payloads are
+  present).
+
+### Why this, not a fine-tune or a bigger model
+
+The model layer was not the problem here - it was told exactly what it was
+given (identical bodies, no ownership signal) and said so in its own
+`MECHANISM` text for the SendROTP finding. The signal layer was silent about
+the gap, and the parser was never told about the third-party hosts at all.
+Both are deterministic-layer fixes, consistent with the project's existing
+design split (`scanner.py` measures, the model interprets).
 
 ## [0.3.0] - 2026-12-24
 

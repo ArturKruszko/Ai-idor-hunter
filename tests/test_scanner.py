@@ -70,6 +70,68 @@ class BigPrograms(unittest.TestCase):
             s.SCOPE.clear()
 
 
+class Denylist(unittest.TestCase):
+    """DEFAULT_DENYLIST: dropped by default, overridable by an explicit --scope."""
+
+    def tearDown(self):
+        s.DENYLIST.clear()
+        s.DENYLIST_HITS.clear()
+        s.SCOPE.clear()
+
+    def test_known_vendor_is_dropped_by_default(self):
+        s.DENYLIST.update(s.DEFAULT_DENYLIST)
+        self.assertIsNone(ex("A", "https://www.googletagmanager.com/gtag/js?id=1"))
+        self.assertIsNone(ex("A", "https://dc.oracleinfinity.io/v4/account/1/client/id"))
+
+    def test_denylist_counts_hits(self):
+        s.DENYLIST.update(s.DEFAULT_DENYLIST)
+        ex("A", "https://www.googletagmanager.com/gtag/js?id=1")
+        ex("A", "https://www.googletagmanager.com/gtag/js?id=2")
+        self.assertEqual(s.DENYLIST_HITS["www.googletagmanager.com"], 2)
+
+    def test_explicit_scope_overrides_denylist(self):
+        s.DENYLIST.update(s.DEFAULT_DENYLIST)
+        s.SCOPE.add("googletagmanager.com")
+        self.assertIsNotNone(ex("A", "https://www.googletagmanager.com/gtag/js?id=1"))
+
+    def test_denylist_does_not_touch_the_actual_target(self):
+        s.DENYLIST.update(s.DEFAULT_DENYLIST)
+        self.assertIsNotNone(ex("A", "https://en.aegeanair.com/sys/Member/SendROTP"))
+
+    def test_denylist_is_off_by_default_module_state(self):
+        """Mirrors --no-denylist / unit tests that never call main(): an empty
+        DENYLIST (the module default) must not block anything."""
+        self.assertIsNotNone(ex("A", "https://www.googletagmanager.com/gtag/js?id=1"))
+
+
+class SelfIdGap(unittest.TestCase):
+    """Byte-identical A/B payloads with no harvested self_ids prove reuse of a
+    test payload, not cross-account access - see CHANGELOG for the Aegean
+    SendROTP/TravellingCompanion case this is modeled on."""
+
+    def test_identical_payload_without_self_ids_is_flagged(self):
+        a, b = ex("A", "https://h/sys/send-otp"), ex("B", "https://h/sys/send-otp")
+        group = s.Group([a, b], "object")
+        s.compute_signals(group)
+        self.assertTrue(any(note.startswith("no self-identifiers") for note in group.notes))
+        self.assertLess(s.derived_confidence(group), 0.30)
+
+    def test_note_absent_once_self_ids_are_known(self):
+        a, b = ex("A", "https://h/sys/send-otp"), ex("B", "https://h/sys/send-otp")
+        a.self_ids |= frozenset(["111"])
+        b.self_ids |= frozenset(["222"])
+        group = s.Group([a, b], "object")
+        s.compute_signals(group)
+        self.assertFalse(any(note.startswith("no self-identifiers") for note in group.notes))
+
+    def test_note_absent_when_payloads_actually_differ(self):
+        a = form("A", "https://h/sys/send-otp", "identifier=111")
+        b = form("B", "https://h/sys/send-otp", "identifier=222")
+        group = s.Group([a, b], "object")
+        s.compute_signals(group)
+        self.assertFalse(any(note.startswith("no self-identifiers") for note in group.notes))
+
+
 class Safety(unittest.TestCase):
     def test_report_redacts_pesel_only(self):
         self.assertEqual(s.redact("44051401359 12345678901"), "<PESEL> 12345678901")

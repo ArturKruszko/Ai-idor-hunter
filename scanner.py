@@ -66,6 +66,31 @@ EXTRA_HEADERS: set[str] = set()
 # Filled from --scope. Empty means every host.
 SCOPE: set[str] = set()
 
+# Known third-party analytics/marketing/ad vendors. A captured HAR from a
+# logged-in SPA is full of calls to these hosts, and they are never the
+# target program's own infrastructure - reporting a "finding" against them
+# wastes researcher reputation (closed as Not Applicable) even when --scope
+# was forgotten. This is a default, not a scope boundary: an explicit
+# --scope entry for one of these hosts always wins (the researcher said so
+# on purpose), and --no-denylist disables this entirely. Keep this list to
+# hosts that are *never* a bug bounty target in their own right, not a guess
+# at any particular program's rules.
+DEFAULT_DENYLIST = {
+    "doubleclick.net", "googletagmanager.com", "google-analytics.com",
+    "googleadservices.com", "googlesyndication.com", "google.com", "google.pl",
+    "bing.com", "clarity.ms", "hotjar.com", "fullstory.com", "mouseflow.com",
+    "oracleinfinity.io", "decibelinsight.net", "sitecorecloud.io",
+    "facebook.com", "facebook.net", "fbcdn.net",
+    "linkedin.com", "licdn.com", "tiktok.com", "snapchat.com", "pinterest.com",
+    "criteo.com", "adsrvr.org", "quantserve.com", "scorecardresearch.com",
+}
+
+# Filled from DEFAULT_DENYLIST unless --no-denylist is given.
+DENYLIST: set[str] = set()
+
+# host -> count of requests dropped by DENYLIST this run, for the summary line.
+DENYLIST_HITS: dict[str, int] = defaultdict(int)
+
 # Per-request noise in Meta (form GraphQL) and Google (batchexecute) traffic.
 SECRET_FIELDS = {"fb_dtsg", "lsd", "jazoest", "at"}
 ACTOR_FIELDS = {"av", "__user"}            # shown to the model, ignored for pairing
@@ -310,11 +335,20 @@ def form_fields(req: dict) -> list[tuple[str, str]]:
             if k not in SECRET_FIELDS and (k in ACTOR_FIELDS or not k.startswith("__"))]
 
 
+def _host_in(host: str, domains: set[str]) -> bool:
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
 def in_scope(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        return not SCOPE  # no host to judge; let --scope decide the default
+    if DENYLIST and _host_in(host, DENYLIST) and not (SCOPE and _host_in(host, SCOPE)):
+        DENYLIST_HITS[host] += 1
+        return False
     if not SCOPE:
         return True
-    host = (urlsplit(url).hostname or "").lower()
-    return any(host == domain or host.endswith("." + domain) for domain in SCOPE)
+    return _host_in(host, SCOPE)
 
 
 def duplicated_params(exchange: Exchange) -> list[str]:
@@ -612,6 +646,20 @@ def compute_signals(group: Group) -> None:
         score += 1
         notes.append("state-changing method")
 
+    if (group.match == "object" and not account_a.self_ids and not account_b.self_ids
+            and account_a.raw_request == account_b.raw_request):
+        # No /me-style endpoint was harvested and --id-a/--id-b were not given,
+        # so there is no per-account identifier to tell "B reached A's object"
+        # apart from "B replayed the exact same test payload A did" - e.g. a
+        # tester filling the same placeholder name/DOB into both accounts'
+        # forms, or an enrollment-flow token that is not account-bound at all.
+        # That is expected overlap, not evidence of cross-account access.
+        score -= 2
+        notes.append("no self-identifiers for either account (no /me endpoint, no "
+                      "--id-a/--id-b) - the request bodies are byte-identical, which is "
+                      "equally consistent with a reused test payload as with a real IDOR; "
+                      "supply --id-a/--id-b to distinguish them")
+
     group.signal = score
     group.notes = notes
 
@@ -633,6 +681,8 @@ def derived_confidence(group: Group) -> float:
         value -= 0.15
     if any(note == "account B was denied" for note in group.notes):
         value -= 0.10
+    if any(note.startswith("no self-identifiers") for note in group.notes):
+        value -= 0.20
     return round(max(0.05, min(0.95, value)), 2)
 
 
@@ -938,6 +988,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Skip pairs whose response bodies are identical")
     parser.add_argument("--no-cap", action="store_true",
                         help="Do not downgrade an unproven HIGH to MEDIUM")
+    parser.add_argument("--no-denylist", action="store_true",
+                        help="Do not drop known third-party analytics/ad/marketing hosts "
+                             "(see DEFAULT_DENYLIST); an explicit --scope entry for such a "
+                             "host already overrides the denylist without this flag")
     args = parser.parse_args(argv)
 
     if args.compare and not args.compare.is_file():
@@ -955,7 +1009,13 @@ def main(argv: list[str] | None = None) -> int:
     SCOPE.clear()
     SCOPE.update(domain.lower().lstrip("*.") for domain in args.scope)
     if not SCOPE:
-        print("[!] No --scope given: third-party hosts from the HAR are analyzed too.")
+        print("[!] No --scope given: third-party hosts from the HAR are analyzed too, apart "
+              "from those in DEFAULT_DENYLIST (use --scope to restrict further, or "
+              "--no-denylist to analyze absolutely everything).")
+    DENYLIST.clear()
+    DENYLIST_HITS.clear()
+    if not args.no_denylist:
+        DENYLIST.update(DEFAULT_DENYLIST)
     shared = shared_ids(args.id_a, args.id_b)
     if shared:
         print(f"[!] --id-a and --id-b share identifier(s) {shared}: the cross-account "
@@ -983,8 +1043,19 @@ def main(argv: list[str] | None = None) -> int:
         groups = [Group([exchange], "single") for exchange in primary]
 
     if not groups:
-        print("[!] No analyzable endpoints after filtering.")
+        if DENYLIST_HITS:
+            print("[!] No analyzable endpoints after filtering - every request matched "
+                  "DENYLIST. Use --scope to include a specific host, or --no-denylist.")
+        else:
+            print("[!] No analyzable endpoints after filtering.")
         return 0
+
+    if DENYLIST_HITS:
+        top = sorted(DENYLIST_HITS.items(), key=lambda item: -item[1])[:8]
+        summary = ", ".join(f"{host} x{count}" for host, count in top)
+        print(f"[*] Denylist dropped {sum(DENYLIST_HITS.values())} request(s) to known "
+              f"third-party hosts (top: {summary}). Use --scope to pull one back in, or "
+              "--no-denylist to disable this filter.")
 
     if args.only_different:
         before = len(groups)
