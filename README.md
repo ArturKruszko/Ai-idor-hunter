@@ -1,8 +1,11 @@
 # Ai-idor-hunter
 
-**Version: 0.3.4 (pre-release)** - see CHANGELOG.md. Validated against a synthetic two-account harness (`tests/make_val_har.py`), one PortSwigger lab run, ~243 MB of live two-account traffic from the Meta Bug Bounty program, and a 500-endpoint airline VDP run on HackerOne. Expect behavior to change before `1.0.0`.
+**Version: 0.4.0 (pre-release)** - see CHANGELOG.md. Validated against a synthetic two-account harness (`tests/make_val_har.py`), one PortSwigger lab run, ~243 MB of live two-account traffic from the Meta Bug Bounty program, a 500-endpoint airline VDP run on HackerOne, and an end-to-end active-capture run on a local OWASP Juice Shop (basket IDOR captured, detected and manually confirmed). Expect behavior to change before `1.0.0`.
 
 Passive HAR analyzer for IDOR and broken access control triage.
+
+> **New here? Start with [QUICKSTART.md](QUICKSTART.md)** - install, verify, and
+> your first triage in four steps. This README is the full reference.
 
 Two exported HAR files in, a ranked triage report out. No proxy, no replay, no
 traffic to the target. Every prompt pairs the request with the real server
@@ -141,11 +144,59 @@ python scanner.py --har account_a.har --compare account_b.har --scope example.co
 | `--json FILE` | Machine-readable output including the signal breakdown. |
 | `--lang pl` | Polish report body, English `RISK` tags. |
 | `--max-endpoints N` | Hard cap, applied after ranking. |
-| `--model`, `--ollama-url`, `--workers` | Runtime options. |
+| `--h1-program HANDLE` | Fill `--scope` from a HackerOne program's eligible structured scope (read-only API). Needs `--h1-user` and `$HACKERONE_API_TOKEN` (or `--h1-token-env`). |
+| `--draft DIR` | Write one markdown draft per finding that passes the reportability gate (one vulnerability per file). You still review and submit by hand. |
+| `--confirm` | **ACTIVE.** One minimal GET as account B against each reportable candidate's URL. Rate-limited, GET-only, stops on third-party PII, never dumps, never submits. Only on programs that allow automated testing, with your own two accounts. |
+| `--confirm-header 'Name: value'` | Account B's session header for `--confirm` (e.g. `'Authorization: Bearer ...'`), repeatable. |
+| `--rate RPS` | Max requests/second for `--confirm` (and `capture.py`). Set it to the program's cap, e.g. `5` for Hack CERT Polska. Default `3`. |
+| `--provider ollama\|openai` | LLM backend. `ollama` (default): local, private, free, offline. `openai`: any OpenAI-compatible API (OpenAI, OpenRouter, a local server). See "Model backend" below. |
+| `--api-base URL` | Base URL for `--provider openai`, e.g. `https://openrouter.ai/api/v1`. Default is OpenAI. |
+| `--api-key-env NAME` | Env var holding the API key for `--provider openai` (default `IDOR_HUNTER_API_KEY`). Read from the environment, **never** passed on the command line. |
+| `--model`, `--ollama-url`, `--workers` | Runtime options. `--model` is the Ollama model, or the API model id for `--provider openai`. |
 | `--version` | Print the installed version and exit. |
 
-Exit codes: `0` finished, `1` usage or input, `2` Ollama or model missing,
+Exit codes: `0` finished, `1` usage or input, `2` backend or model missing,
 `3` every analysis failed.
+
+---
+
+## Model backend
+
+The verdict layer is the one non-deterministic step, and on a 7B it is also the
+weakest (see "Model size" below). Two backends share the exact same prompt and
+output contract:
+
+**`--provider ollama` (default).** Local, private, free, offline. Evidence never
+leaves your machine - the right default for anything you have not cleared for a
+third party. Setup as above (`ollama create idor-hunter -f Modelfile`).
+
+**`--provider openai`.** Any OpenAI-compatible `/chat/completions` endpoint. The
+same system prompt that the Modelfile bakes into the local model is sent as the
+system message, read straight from the Modelfile so the two stay in step. Use
+this when the 7B's `UNKNOWN` rate or contract breaks cost you more than the
+trade-offs: a frontier model reads the second A/B block reliably, follows the
+contract, and writes a usable `MECHANISM`/`POC`.
+
+```bash
+# OpenRouter: one key, many models (Claude, GPT, ...). Mirrors Decepticon's
+# multi-provider idea with zero extra dependencies - still just `requests`.
+export IDOR_HUNTER_API_KEY=sk-or-...
+python scanner.py --har a.har --compare b.har --scope example.com \
+    --provider openai --api-base https://openrouter.ai/api/v1 \
+    --model anthropic/claude-sonnet-4 --id-a 1001 --id-b 1002 --out report.md
+```
+
+**The trade-off that matters for bug bounty.** With `--provider openai` the
+sanitized evidence (secrets and PII already masked) is sent to a third party.
+That is fine for a lab or a program that allows it, and wrong for traffic you
+have not cleared to leave your machine. The key is read from the environment,
+never the command line, so it does not land in your shell history. Local Ollama
+stays the default precisely so the private path is the path of least resistance.
+
+The decision layer is unaffected either way: statuses, id/data overlap and HPP
+are measured in Python before any model runs, and the deterministic cap still
+downgrades an unproven `HIGH`. A stronger model writes a better `MECHANISM` and
+`POC`; it does not get a vote the signals did not already earn.
 
 ---
 
@@ -175,9 +226,13 @@ yourtarget.com` is still the real scope boundary; forgetting it is how a
 500-endpoint HAR turns into a report where 10 of 12 "findings" are Google Ads
 and Oracle Infinity instead of the target.
 
-**Harvest or supply real identifiers.** If the target has no `/me`-style
-endpoint the scanner can read on its own, pass `--id-a`/`--id-b` with your
-own two accounts' actual ids. Without either, two accounts filling the same
+**Harvest or supply real identifiers.** The scanner reads the caller's own id
+on its own from three places: a `/me`-style endpoint (now including
+`whoami`/`userinfo`/`account`/`profile`), **and the payload of a bearer or
+cookie JWT** (decoded before the token is masked - the token itself is never
+stored), so a JWT/OIDC app like Juice Shop usually needs no manual ids. If none
+of those is present, pass `--id-a`/`--id-b` with your own two accounts' actual
+ids. Without either, two accounts filling the same
 placeholder test data (same first/last name, same DOB) into the same form
 pair up as `match=object` with identical bodies - which looks like a finding
 but only proves the tester typed the same thing twice. The report calls this
@@ -299,6 +354,77 @@ Replay stays opt-in. Confirmation stays your job.
 
 ---
 
+## Active modes (opt-in)
+
+Passive stays the default and the base. The active layer exists so the one
+tedious part - capturing two accounts' traffic, then confirming a candidate -
+can be automated **without leaving the rules**. Every active path shares the
+same backbone: a global rate limiter (`ratelimit.py`), GET-only, in-scope-only,
+your own two accounts only, stop on a third party's data, and no auto-submit.
+The ceiling is set by the program, not the tool: use these only where the policy
+allows automated testing, and set `--rate` to its cap.
+
+**Rate limit.** `--rate RPS` (and `capture.py --rate`) throttle the *combined*
+request rate across all workers through a per-host token bucket. Set it to the
+program's number - e.g. Hack CERT Polska allows automated tools at **5 req/s**,
+so `--rate 5`. Without an explicit cap it defaults to a conservative `3`.
+
+**Auto-capture** (`capture.py`, Playwright). Loads account A from a saved
+`storageState`, crawls same-origin in-scope pages **GET-only** while recording
+the real object **requests** A's browser issues, then re-requests those exact
+URLs as account B (via `fetch` inside B's page, carrying B's own bearer +
+cookies) - producing `account_a.har` / `account_b.har`. Replaying A's actual
+request URLs (not A's page URLs) is deliberate: on a bearer-token SPA, re-opening
+the same *pages* as B makes B's app fetch B's *own* ids, which destroys the
+cross-account comparison. A per-request route guard aborts every non-GET,
+off-scope or heavy-subresource request and rate-limits the rest. It never types a
+password (you supply storageState files), and never submits.
+
+Generate the two auth files once with `login_once.py` (you log in by hand; it
+never sees your password). It also snapshots `sessionStorage` into a companion
+`<out>.session.json`, because Playwright's `storageState` does not persist it and
+some SPAs keep per-session object ids there (Juice Shop's basket id `bid`);
+`capture.py` restores it so A's basket request carries a real id instead of
+`/rest/basket/NaN`. Both files hold a live session and are git-ignored.
+
+```bash
+pip install -r requirements-active.txt && python -m playwright install chromium
+# one-time, per account (log in by hand in the window that opens):
+python login_once.py --url https://app.example.com --out a.state.json
+python login_once.py --url https://app.example.com --out b.state.json
+# then capture both accounts headless:
+python capture.py --start https://app.example.com --scope example.com \
+    --auth-a a.state.json --auth-b b.state.json --rate 5 \
+    --out-a account_a.har --out-b account_b.har
+```
+
+**Confirm** (`scanner.py --confirm`). After triage, one minimal GET as account B
+against each *reportable* candidate, rate-limited, GET-only, redirects off. It
+raises `ForeignDataStop` and halts the instant a response carries PII that
+belongs to neither of your two accounts - the program rule "if you reach someone
+else's data, stop" turned into code. It keeps the overlap proof, never the body.
+
+```bash
+python scanner.py --har a.har --compare b.har --scope example.com \
+    --id-a 1001 --id-b 1002 --draft drafts/ \
+    --confirm --rate 5 --confirm-header "Authorization: Bearer <account-B-token>"
+```
+
+**Auto-scope.** `--h1-program HANDLE --h1-user YOU` (token in
+`$HACKERONE_API_TOKEN`) fills `--scope` from the program's eligible structured
+scope. Read-only metadata; it does not decide whether automation is allowed -
+that is still yours to read in the policy.
+
+**Reportability gate + drafts.** `reportability()` is a deterministic 7-check
+gate (cross-account proof, real pairing, no false-positive marker, HIGH/MEDIUM,
+confidence, IMPACT, POC) - the same idea as a "7-Question Gate". `--draft DIR`
+writes one markdown file per passing candidate (one vulnerability per report)
+with the checklist, any confirmation result, and a "review and submit by hand"
+banner. **Nothing here ever submits a report** - that step stays human, which is
+also what HackerOne's own policy on automated tooling requires.
+
+---
+
 ## Validation harness
 
 `tests/make_val_har.py` writes a synthetic two-account HAR pair plus a
@@ -390,6 +516,7 @@ Validated passively against ~243 MB of live two-account traffic (`--har` + `--co
 - **Concrete takeaways, fixed in 0.3.4:** Live traffic exposed two high-volume noise patterns in large React/Relay apps — client telemetry endpoints (`/logging_client_events`, `/ajax/bz`) consuming `--max-endpoints` budget, now dropped by `DEFAULT_NOISE_PATHS`; and internal Relay feature flags (`__relay_internal__pv__*`) splitting identical GraphQL queries into separate groups, now stripped before pairing.
 - **Airline VDP validation (HackerOne):** Filtered a 500-endpoint HAR down to 10 first-party endpoints (`DEFAULT_DENYLIST` dropped 59 third-party analytics/ad requests even without `--scope`), eliminating false `MEDIUM` findings on identical two-account form submissions via `SelfIdGap` and on the single-account variant of the same form (a bracketed list position with no second account to compare against) via `ListIndexOnly`.
 - **PortSwigger Web Security Academy validation:** Ran against a captured HAR from the "User ID controlled by request parameter" access-control lab (two accounts, `wiener` and `admin`, browser-driven through the lab's own web UI), confirming correct parsing and pairing of a straightforward path/query-parameter IDOR case end to end, independent of the two live bug bounty data sources above. A sanitized exchange from this run is in [`sample_report.md`](sample_report.md).
+- **OWASP Juice Shop — active chain, end to end:** Drove the *active* path on a local Juice Shop (two seeded accounts, `alice` = JWT id `26` and `bob` = JWT id `27`). `login_once.py` → `capture.py` (request-replay, GET-only, rate-limited) → passive detection yielded `CROSS-ACCOUNT PROOF = 1`: `GET /rest/basket/6` (signal 5, *"account B's response contains identifier(s) of A: 26"*). Manual confirmation — one GET to `/rest/basket/6` with bob's bearer — returned HTTP 200 and a basket owned by `UserId: 26`, i.e. bob reading alice's basket. This is the first run where the whole `capture → detect → confirm` chain was exercised against a bearer-token SPA; the fixes it drove (request-replay, sessionStorage restore, shared-resource FP demotion) are in CHANGELOG 0.4.0. Juice Shop is an intentionally vulnerable lab, so this validates the toolchain rather than being a submittable finding. Reproduce with `python live_test.py`.
 
 A full changelog of this release against the previous one lives in
 [CHANGELOG.md](CHANGELOG.md).
@@ -402,7 +529,7 @@ A full changelog of this release against the previous one lives in
 python -m unittest discover -s tests -v
 ```
 
-No model needed (38 tests). The suite pins down pairing, key building,
+No model needed (65 tests). The suite pins down pairing, key building,
 filtering, sanitization, decoding, signal scoring, verdict parsing, exit codes,
 the cap (`cap_unproven_high`, including that HPP survives it), `--scope`,
 manually supplied `--id-a`/`--id-b`, the redaction helpers, Meta/Google

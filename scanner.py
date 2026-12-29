@@ -26,23 +26,35 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import sys
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 import requests
 
-__version__ = "0.3.4"
+__version__ = "0.4.0"
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "idor-hunter"
+
+# --- LLM backend (set from CLI in main) ------------------------------------- #
+# "ollama"  -> local Ollama /api/generate (default; private, free, offline).
+# "openai"  -> any OpenAI-compatible /chat/completions endpoint (OpenAI,
+#              OpenRouter, a local OpenAI-compatible server, ...). The key is
+#              read from the environment, never passed on the command line.
+PROVIDER = "ollama"
+API_BASE = ""
+API_KEY = ""
+API_KEY_ENV = "IDOR_HUNTER_API_KEY"
 
 IGNORED_EXTENSIONS = (
     ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
@@ -111,6 +123,14 @@ VOLATILE_QUERY = {"_reqid", "bl", "f.sid", "hl", "rt", "source-path", "_", "cb"}
 IDENTITY_KEYS = {"id", "user_id", "account_id", "org_id", "uuid", "actor_id",
                  "viewer_id", "tenant_id"}
 
+# JWT claims that carry the caller's own identity. Decoded from the token
+# PAYLOAD only (never the signature), before the Authorization/Cookie header is
+# masked, so a JWT-based app (Juice Shop and most modern SPAs) populates
+# self_ids without a /me endpoint or manual --id-a/--id-b. The token itself is
+# never stored or printed.
+JWT_IDENTITY_CLAIMS = IDENTITY_KEYS | {"sub", "email", "mail", "upn", "preferred_username"}
+JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.(eyJ[A-Za-z0-9_-]{5,})\.[A-Za-z0-9_-]{5,}")
+
 # Secrets that survive header redaction (URLs, JSON bodies).
 SECRET_PATTERNS = (
     (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]{16,}=*"), r"\1<TOKEN>"),
@@ -129,8 +149,11 @@ METHOD_PRIORITY = {"DELETE": 3, "PATCH": 3, "PUT": 3, "POST": 2}
 ID_SEGMENT = re.compile(
     r"/(?:[0-9]+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}|(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{16,})(?=/|$)"
 )
-# Endpoints that answer with the caller's own identity.
-SELF_RE = re.compile(r"/(?:me|current|self)(?:/|$)|\bviewer\b", re.I)
+# Endpoints that answer with the caller's own identity. `whoami`/`userinfo`
+# cover JWT/OIDC apps (Juice Shop's /rest/user/whoami); `account`/`profile`
+# singular (not the plural /accounts/{id}, which is a foreign object).
+SELF_RE = re.compile(
+    r"/(?:me|current|self|whoami|userinfo)(?:/|$)|/(?:account|profile)(?:/|$)|\bviewer\b", re.I)
 # A bracketed/array field name (items[0].field) or a RemoveAtIndex=N style
 # key: a *position* within the caller's own session-scoped list, not a global
 # object id. Seen on a real VDP's profile-form endpoint, where a single-
@@ -199,6 +222,24 @@ OUTPUT_CONTRACT = (
     "POC: <numbered manual verification steps using account B against account A's object>"
 )
 
+# The Ollama model bakes the full system prompt into the Modelfile. The
+# OpenAI-compatible backend has no baked model, so it sends the same prompt as
+# a system message - read straight from the Modelfile to avoid drift, with a
+# minimal fallback if the file is not next to scanner.py.
+_FALLBACK_SYSTEM = INSTRUCTION + "\n\n" + OUTPUT_CONTRACT
+
+
+def _load_system_prompt() -> str:
+    try:
+        text = (Path(__file__).parent / "Modelfile").read_text(encoding="utf-8")
+    except OSError:
+        return _FALLBACK_SYSTEM
+    match = re.search(r'SYSTEM """(.*?)"""', text, re.S)
+    return match.group(1) if match else _FALLBACK_SYSTEM
+
+
+SYSTEM_PROMPT = _load_system_prompt()
+
 
 @dataclass
 class Exchange:
@@ -257,6 +298,7 @@ class Analysis:
     signals_shown: list[str] = field(default_factory=list)
     text: str = ""
     error: str | None = None
+    confirmation: dict | None = None
 
     @property
     def endpoint(self) -> str:
@@ -283,6 +325,31 @@ def neutralise(text: str) -> str:
     return text.replace("### Instruction:", "[INSTRUCTION]").replace(
         "### Input:", "[INPUT]").replace("### Response:", "[RESPONSE]").replace(
         "### SIGNALS", "[SIGNALS]")
+
+
+def jwt_identities(values: Iterable[str]) -> set[str]:
+    """Identity claims (sub, email, user_id, ...) from any JWT in these header
+    values. Decodes the base64url PAYLOAD only; the signature is ignored and the
+    token itself is never returned. Called before the Authorization/Cookie
+    header is masked, so a bearer or cookie JWT seeds self_ids the way a /me
+    endpoint would - without it, JWT-only apps need manual --id-a/--id-b."""
+    found: set[str] = set()
+    for value in values:
+        for match in JWT_RE.finditer(value or ""):
+            payload = match.group(1)
+            try:
+                raw = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+                claims = json.loads(raw)
+            except (binascii.Error, ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(claims, dict):
+                continue
+            for key, item in claims.items():
+                if str(key).lower() in JWT_IDENTITY_CLAIMS and isinstance(item, (str, int)):
+                    text = str(item)
+                    if 0 < len(text) <= 64:
+                        found.add(text)
+    return found
 
 
 def clip(text: str, limit: int) -> str:
@@ -490,6 +557,9 @@ def build_exchange(entry: dict, side: str) -> Exchange | None:
     if "fb_api_req_friendly_name" in form_map:
         endpoint += f" [{form_map['fb_api_req_friendly_name']}]"
 
+    # Harvest the caller's own id from a bearer/cookie JWT before it is masked.
+    jwt_ids = jwt_identities(header.get("value", "") for header in (req.get("headers") or []))
+
     return Exchange(
         side=side,
         route_key=route_key,
@@ -497,6 +567,7 @@ def build_exchange(entry: dict, side: str) -> Exchange | None:
         endpoint=endpoint,
         raw_request=clip(raw_request, REQUEST_CLIP),
         raw_response=clip(raw_response, RESPONSE_CLIP),
+        self_ids=frozenset(jwt_ids),
     )
 
 
@@ -549,9 +620,12 @@ def harvest_self_ids(exchanges: list[Exchange]) -> None:
 
     Only self-serving endpoints are read. The JSON walk stops after two levels
     and only accepts identity-shaped keys, so a browsed foreign object cannot
-    masquerade as the caller. Truncated bodies fall back to a regex.
+    masquerade as the caller. Truncated bodies fall back to a regex. Any ids
+    already found in a JWT (set by build_exchange) are kept and merged in.
     """
     found: set[str] = set()
+    for exchange in exchanges:
+        found |= set(exchange.self_ids)  # JWT-derived ids, keep them
     for exchange in exchanges:
         if not SELF_RE.search(exchange.endpoint):
             continue
@@ -680,8 +754,29 @@ def compute_signals(group: Group) -> None:
 
     leaked = sorted(value for value in personal_data(account_a.body) if value in account_b.body)
     if leaked:
-        score += 3
-        notes.append(f"account B received data belonging to A: {', '.join(leaked[:3])}")
+        endpoint_path = urlsplit(account_a.endpoint.partition(" ")[2]).path
+        path_has_id = bool(ID_SEGMENT.search(endpoint_path))
+        # A public/shared resource (app config, a product list, a /.well-known
+        # file) returns the SAME body to everyone, so A's "personal-looking"
+        # strings trivially appear in B's identical copy. That is not proof of
+        # cross-account access to A's PRIVATE object. Only treat the leak as
+        # proof when there is an object dimension: the endpoint path carries an
+        # id, OR B requested one of A's identifiers, OR the leaked values are
+        # A's own identity markers (self_ids). Otherwise demote it: keep it on
+        # the radar with a note, but do not count it as cross-account proof.
+        identical_public = (account_a.body == account_b.body
+                            and not path_has_id
+                            and not shared
+                            and not (account_a.self_ids & set(leaked)))
+        if identical_public:
+            notes.append("shared/public resource: account B received the same body as A, but "
+                         "the endpoint carries no object id and B requested none of A's "
+                         "identifiers - this is the signature of a resource served identically "
+                         "to everyone (config, public list), not access to A's private object; "
+                         "verify by hand whether this endpoint is meant to be public")
+        else:
+            score += 3
+            notes.append(f"account B received data belonging to A: {', '.join(leaked[:3])}")
 
     if 200 <= account_b.status < 300:
         echoed = sorted(sid for sid in account_a.self_ids - account_b.self_ids
@@ -763,6 +858,14 @@ def prioritise(groups: list[Group]) -> list[Group]:
 
 def preflight(base_url: str, model: str) -> None:
     """Fail before the loop if the runtime or model is missing."""
+    if PROVIDER == "openai":
+        if not API_KEY:
+            print(f"[FATAL] --provider openai but ${API_KEY_ENV} is empty. "
+                  f"Export the key first, e.g.  export {API_KEY_ENV}=sk-...", file=sys.stderr)
+            raise SystemExit(2)
+        print(f"[*] Backend: OpenAI-compatible API at {API_BASE} (model {model})")
+        return
+
     try:
         response = requests.get(f"{base_url}/api/tags", timeout=10)
         response.raise_for_status()
@@ -799,9 +902,9 @@ def build_prompt(group: Group, lang: str) -> str:
     )
 
 
-def call_model(base_url: str, model: str, prompt: str) -> str:
+def call_model_ollama(base_url: str, model: str, prompt: str) -> str:
     """POST to Ollama with one retry on transient transport errors."""
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "prompt": prompt,
         "stream": False,
@@ -820,6 +923,46 @@ def call_model(base_url: str, model: str, prompt: str) -> str:
             if attempt == 0:
                 time.sleep(RETRY_DELAY)
     raise RuntimeError(last_error)
+
+
+def call_model_api(base_url: str, api_key: str, model: str, system: str, prompt: str) -> str:
+    """POST to an OpenAI-compatible /chat/completions endpoint (OpenAI,
+    OpenRouter, a local OpenAI-compatible server, ...). The baked Modelfile
+    system prompt is sent as the system message instead; one retry on transient
+    errors. The key is read from the environment, never logged."""
+    url = base_url.rstrip("/") + "/chat/completions"
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": NUM_PREDICT,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    last_error = ""
+    for attempt in range(2):
+        try:
+            response = requests.post(url, json=payload, headers=headers, timeout=180)
+            response.raise_for_status()
+            data = response.json()
+            return (data["choices"][0]["message"]["content"] or "").strip()
+        except Exception as exc:
+            last_error = str(exc)
+            if attempt == 0:
+                time.sleep(RETRY_DELAY)
+    raise RuntimeError(last_error)
+
+
+def call_model(base_url: str, model: str, prompt: str) -> str:
+    """Dispatch to the configured backend (module-level PROVIDER)."""
+    if PROVIDER == "openai":
+        return call_model_api(API_BASE or base_url, API_KEY, model, SYSTEM_PROMPT, prompt)
+    return call_model_ollama(base_url, model, prompt)
 
 
 PROOF_PREFIXES = ("account B requested", "account B received",
@@ -841,6 +984,41 @@ def cap_unproven_high(risk: str, group: Group) -> tuple[str, str | None]:
 def shared_ids(id_a: Iterable[str], id_b: Iterable[str]) -> list[str]:
     """Identifiers supplied for both accounts - they cancel out as cross-account proof."""
     return sorted(set(id_a) & set(id_b))
+
+
+REPORTABLE_MIN_CONFIDENCE = 0.5
+# Notes that mark a finding as not-yet-reportable (known false-positive shapes).
+FP_NOTE_PREFIXES = (
+    "no self-identifiers",
+    "the only client-controlled-looking field",
+    "account B was denied",
+    "pairing by shape only",
+    "account B returned no body",
+    "downgraded from HIGH",
+    "shared/public resource",
+)
+
+
+def reportability(analysis: Analysis) -> tuple[bool, list[tuple[str, bool]]]:
+    """A deterministic gate before a finding is worth a human's time to submit -
+    the same idea as Pentest Agent Suite's "7-Question Gate". Returns (ok, checks).
+    It never auto-submits anything; it only separates "worth replaying by hand"
+    from "triage noise"."""
+    group = analysis.group
+    proven = any(note.startswith(PROOF_PREFIXES) for note in group.notes)
+    text = analysis.text or ""
+    checks = [
+        ("cross-account proof or HPP present", proven),
+        ("real object pairing (or HPP)", group.match == "object" or proven),
+        ("no known false-positive marker",
+         not any(note.startswith(FP_NOTE_PREFIXES) for note in group.notes)),
+        ("risk is HIGH or MEDIUM", analysis.risk in ("HIGH", "MEDIUM")),
+        (f"confidence >= {REPORTABLE_MIN_CONFIDENCE}",
+         (analysis.confidence or 0.0) >= REPORTABLE_MIN_CONFIDENCE),
+        ("IMPACT present", "IMPACT:" in text),
+        ("POC present", "POC:" in text),
+    ]
+    return all(ok for _, ok in checks), checks
 
 
 def parse_verdict(text: str) -> tuple[str, float | None]:
@@ -1014,12 +1192,131 @@ def write_json(path: Path, analyses: list[Analysis]) -> None:
     path.write_text(redact(json.dumps(payload, indent=2, ensure_ascii=False)), encoding="utf-8")
 
 
+def _endpoint_method_url(endpoint: str) -> tuple[str, str]:
+    """('GET', 'https://host/path') from an Analysis.endpoint string."""
+    method, _, rest = endpoint.partition(" ")
+    return method.upper(), rest.split(" [", 1)[0]
+
+
+def write_drafts(directory: Path, analyses: list[Analysis], args: argparse.Namespace) -> int:
+    """One markdown draft per finding that passes the reportability gate - one
+    vulnerability per file, as programs require. Never submits: the banner and
+    the manual-confirmation checklist stay in every file."""
+    directory.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for index, analysis in enumerate(analyses, 1):
+        if analysis.failed:
+            continue
+        ok, checks = reportability(analysis)
+        if not ok:
+            continue
+        written += 1
+        slug = re.sub(r"[^a-z0-9]+", "-", analysis.endpoint.lower()).strip("-")[:48]
+        lines = [
+            f"# Candidate {written}: {analysis.risk} - `{analysis.endpoint}`",
+            "",
+            "> DRAFT. This tool is passive triage. Reproduce by hand between your "
+            "own two accounts, confirm the impact, then submit through the program "
+            "manually. This file is never submitted for you.",
+            "",
+            f"- Risk: {analysis.risk} | Confidence: {analysis.confidence}",
+            f"- Pairing: {analysis.group.match} | Signal: {analysis.group.signal}",
+            "",
+            "## Reportability gate",
+            "",
+        ]
+        lines += [f"- [{'x' if passed else ' '}] {name}" for name, passed in checks]
+        if analysis.confirmation:
+            conf = analysis.confirmation
+            lines += ["", "## Active confirmation (--confirm)", ""]
+            if conf.get("stopped"):
+                lines.append(f"- STOPPED: {conf['stopped']}")
+            else:
+                lines.append(f"- B -> A's object: HTTP {conf.get('status')}, "
+                             f"{conf.get('bytes')} bytes, own-data overlap: "
+                             f"{', '.join(conf.get('own_overlap') or []) or 'none'}")
+        lines += [
+            "", "## Model analysis", "", redact(analysis.text),
+            "", "## Sanitized evidence", "", "```http",
+            redact(format_exchanges(analysis.group)), "```", "",
+        ]
+        (directory / f"FIND-{written:02d}-{slug or 'finding'}.md").write_text(
+            "\n".join(lines), encoding="utf-8")
+    print(f"[+] Drafts: {written} reportable candidate(s) written to {directory}/ "
+          "(review and submit manually).")
+    return written
+
+
+def run_confirmation(analyses: list[Analysis], args: argparse.Namespace) -> None:
+    """Opt-in active step: one minimal GET as account B against each reportable
+    candidate, rate-limited, GET only, stop on third-party PII. Confirms the
+    access without dumping data; never writes and never submits."""
+    import active  # lazy: keeps the passive import graph clean and dependency-free
+    from ratelimit import RateLimiter
+
+    try:
+        headers = active.parse_header_args(args.confirm_header)
+    except ValueError as exc:
+        print(f"[FATAL] {exc}", file=sys.stderr)
+        return
+    if not headers:
+        print("[!] --confirm needs account B's session via --confirm-header "
+              "'Authorization: Bearer ...' (or 'Cookie: ...'). Skipping confirmation.",
+              file=sys.stderr)
+        return
+
+    own_ids = set(args.id_a) | set(args.id_b)
+    limiter = RateLimiter(args.rate)
+    candidates = [a for a in analyses if not a.failed and reportability(a)[0]]
+    print(f"[*] --confirm: {len(candidates)} candidate(s), GET only, <= {args.rate} req/s, "
+          "stop on third-party data.")
+
+    for analysis in candidates:
+        method, url = _endpoint_method_url(analysis.endpoint)
+        if method != "GET":
+            analysis.confirmation = {"stopped": f"not confirmed: {method} is not a safe GET"}
+            print(f"    [skip] {url[:70]} ({method}, not GET-safe)")
+            continue
+        try:
+            result = active.confirm_candidate(url, headers, limiter, own_ids)
+        except active.ForeignDataStop as stop:
+            analysis.confirmation = {"stopped": str(stop)}
+            print(f"    [STOP] {stop}")
+            print("[!] Third-party data reached. Stopping confirmation now, per program rules.")
+            break
+        except Exception as exc:  # noqa: BLE001 - a transport error must not crash the run
+            analysis.confirmation = {"stopped": f"request failed: {exc}"}
+            print(f"    [err]  {url[:70]} -> {exc}")
+            continue
+        analysis.confirmation = result
+        print(f"    [ok]   {url[:70]} -> HTTP {result['status']}, "
+              f"own-overlap: {', '.join(result['own_overlap']) or 'none'}")
+
+
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Passive IDOR triage over HAR exports.")
+    parser = argparse.ArgumentParser(
+        description="Passive IDOR / broken-access-control triage over HAR exports.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  # basic two-account triage\n"
+            "  python scanner.py --har a.har --compare b.har --scope example.com "
+            "--id-a 1001 --id-b 1002 --out report.md\n\n"
+            "  # stronger model via an API, one report file per finding\n"
+            "  export IDOR_HUNTER_API_KEY=sk-or-...\n"
+            "  python scanner.py --har a.har --compare b.har --scope example.com "
+            "--provider openai \\\n"
+            "      --api-base https://openrouter.ai/api/v1 --model anthropic/claude-sonnet-4 "
+            "--draft drafts/\n\n"
+            "  # active confirmation (only where automation is allowed), capped at 5 req/s\n"
+            "  python scanner.py --har a.har --compare b.har --scope example.com "
+            "--id-a 1001 --id-b 1002 \\\n"
+            "      --confirm --rate 5 --confirm-header \"Authorization: Bearer <account-B-token>\"\n\n"
+            "New here? See QUICKSTART.md."))
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--har", required=True, type=Path, help="Primary HAR file (account A)")
     parser.add_argument("--compare", type=Path, help="Second HAR from another account (B)")
@@ -1028,8 +1325,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lang", choices=["en", "pl"], default="en", help="Report language")
     parser.add_argument("--min-severity", choices=["LOW", "MEDIUM", "HIGH"], default="MEDIUM",
                         help="Lowest severity written to the report")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="Ollama model name")
+    parser.add_argument("--model", default=DEFAULT_MODEL,
+                        help="Model name: the Ollama model, or the API model id "
+                             "for --provider openai (e.g. anthropic/claude-sonnet-4, gpt-4o)")
     parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL, help="Ollama base URL")
+    parser.add_argument("--provider", choices=["ollama", "openai"], default="ollama",
+                        help="LLM backend: local Ollama (default; private, free, offline) "
+                             "or an OpenAI-compatible API (stronger verdicts, per-token cost, "
+                             "sanitized evidence leaves your machine)")
+    parser.add_argument("--api-base", default="https://api.openai.com/v1", metavar="URL",
+                        help="Base URL for --provider openai: OpenAI, OpenRouter "
+                             "(https://openrouter.ai/api/v1), or a local OpenAI-compatible server")
+    parser.add_argument("--api-key-env", default="IDOR_HUNTER_API_KEY", metavar="NAME",
+                        help="Env var holding the API key for --provider openai "
+                             "(read from the environment, never passed on the command line)")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel analyses")
     parser.add_argument("--max-endpoints", type=int, default=500, help="Hard cap on analyzed endpoints")
     parser.add_argument("--extra-header", action="append", default=[], metavar="NAME",
@@ -1051,7 +1360,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "(see DEFAULT_NOISE_PATHS), e.g. client-event logging "
                              "endpoints that consume --max-endpoints budget without "
                              "being authorization-relevant")
+    # --- Auto-scope from the HackerOne API (read-only metadata) ------------- #
+    parser.add_argument("--h1-program", metavar="HANDLE",
+                        help="Fill --scope from this HackerOne program's eligible "
+                             "structured scope (read-only API call). Combined with "
+                             "any manual --scope.")
+    parser.add_argument("--h1-user", help="HackerOne API username (for --h1-program)")
+    parser.add_argument("--h1-token-env", default="HACKERONE_API_TOKEN", metavar="NAME",
+                        help="Env var holding the HackerOne API token (default "
+                             "HACKERONE_API_TOKEN); read from the environment, never the CLI")
+    # --- Reporting gate / drafts (never auto-submits) ---------------------- #
+    parser.add_argument("--draft", type=Path, metavar="DIR",
+                        help="Write one markdown draft per finding that passes the "
+                             "reportability gate into DIR (one vulnerability per file). "
+                             "You still review and submit by hand.")
+    # --- Optional active confirmation (opt-in, rate-limited, GET only) ----- #
+    parser.add_argument("--confirm", action="store_true",
+                        help="After triage, send ONE minimal GET as account B against "
+                             "each reportable candidate's URL to confirm the access. "
+                             "ACTIVE: respects --rate, stops on third-party PII, never "
+                             "writes/deletes, never dumps. Only on programs that allow "
+                             "automated testing, and with your own two accounts.")
+    parser.add_argument("--confirm-header", action="append", default=[], metavar="'Name: value'",
+                        help="Header sent with --confirm requests, e.g. account B's "
+                             "'Authorization: Bearer ...' or 'Cookie: ...' (repeatable)")
+    parser.add_argument("--rate", type=float, default=3.0, metavar="RPS",
+                        help="Max requests/second for --confirm (set to the program's "
+                             "cap, e.g. 5 for Hack CERT Polska). Default 3.")
     args = parser.parse_args(argv)
+    if args.rate <= 0:
+        parser.error("--rate must be > 0")
 
     if args.compare and not args.compare.is_file():
         parser.error(f"--compare file not found: {args.compare}")
@@ -1063,10 +1401,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    global PROVIDER, API_BASE, API_KEY, API_KEY_ENV
+    PROVIDER = args.provider
+    API_BASE = args.api_base
+    API_KEY_ENV = args.api_key_env
+    API_KEY = os.environ.get(args.api_key_env, "") if args.provider == "openai" else ""
     EXTRA_HEADERS.clear()
     EXTRA_HEADERS.update(name.lower() for name in args.extra_header)
     SCOPE.clear()
     SCOPE.update(domain.lower().lstrip("*.") for domain in args.scope)
+    if args.h1_program:
+        import h1_scope
+        token = os.environ.get(args.h1_token_env, "")
+        if not args.h1_user or not token:
+            print(f"[FATAL] --h1-program needs --h1-user and ${args.h1_token_env}",
+                  file=sys.stderr)
+            return 1
+        try:
+            assets = h1_scope.fetch_scope(args.h1_program, args.h1_user, token)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[FATAL] HackerOne scope fetch failed: {exc}", file=sys.stderr)
+            return 1
+        added = set()
+        for asset in assets:
+            host = asset if "://" in asset else "http://" + asset.lstrip("*.")
+            host = (urlsplit(host).hostname or "").lower()
+            if host:
+                added.add(host)
+        SCOPE.update(added)
+        print(f"[*] HackerOne '{args.h1_program}': added {len(added)} in-scope host(s).")
     if not SCOPE:
         print("[!] No --scope given: third-party hosts from the HAR are analyzed too, apart "
               "from those in DEFAULT_DENYLIST (use --scope to restrict further, or "
@@ -1152,13 +1515,20 @@ def main(argv: list[str] | None = None) -> int:
             label = "[ERR] " + (analysis.error or "") if analysis.failed else analysis.risk
             print(f"[{index}/{len(futures)}] {analysis.endpoint[:70]} -> {label}")
 
+    if args.confirm:
+        run_confirmation(analyses, args)
+
     write_markdown(args.out, analyses, args)
     if args.json:
         write_json(args.json, analyses)
+    if args.draft:
+        write_drafts(args.draft, analyses, args)
 
     high_medium = sum(1 for a in analyses if a.risk in ("HIGH", "MEDIUM"))
+    reportable = sum(1 for a in analyses if not a.failed and reportability(a)[0])
     failed = sum(1 for a in analyses if a.failed)
-    print(f"\n[+] Done. Findings HIGH/MEDIUM: {high_medium}. Failed: {failed}. Report: {args.out}")
+    print(f"\n[+] Done. Findings HIGH/MEDIUM: {high_medium}. Reportable (gate): {reportable}. "
+          f"Failed: {failed}. Report: {args.out}")
 
     if analyses and failed == len(analyses):
         print("[FATAL] Every analysis failed - the report is empty of verdicts.")

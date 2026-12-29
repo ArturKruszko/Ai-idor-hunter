@@ -1,11 +1,19 @@
 """Regression tests. No model needed."""
+import base64
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import generate_dataset as gen  # noqa: E402
+
+import active  # noqa: E402
+import capture  # noqa: E402
+import h1_scope  # noqa: E402
+import ratelimit  # noqa: E402
 import scanner as s  # noqa: E402
 
 
@@ -276,6 +284,259 @@ class ManualIds(unittest.TestCase):
     def test_shared_ids_detected(self):
         self.assertEqual(s.shared_ids(["9001", "9002"], ["9002"]), ["9002"])
         self.assertEqual(s.shared_ids(["9001"], ["9002"]), [])
+
+
+class JwtHarvest(unittest.TestCase):
+    """A bearer/cookie JWT seeds self_ids without a /me endpoint (v0.4)."""
+
+    @staticmethod
+    def _token(claims):
+        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+        return "eyJhbGciOiJIUzI1NiJ9." + payload + ".SignaturePartLongEnough"
+
+    def test_jwt_identities_decodes_payload_only(self):
+        token = self._token({"sub": "42", "email": "alice@juice-sh.op", "role": "x"})
+        ids = s.jwt_identities([f"Bearer {token}"])
+        self.assertIn("42", ids)
+        self.assertIn("alice@juice-sh.op", ids)
+        self.assertNotIn("x", ids)  # non-identity claim ignored
+
+    def test_jwt_garbage_is_ignored(self):
+        self.assertEqual(s.jwt_identities(["Bearer not.a.jwt"]), set())
+        self.assertEqual(s.jwt_identities([""]), set())
+
+    def test_build_exchange_harvests_jwt_from_authorization(self):
+        token = self._token({"sub": "1", "email": "alice@juice-sh.op"})
+        req = {"method": "GET", "url": "https://h/rest/basket/1", "queryString": [],
+               "headers": [{"name": "Authorization", "value": f"Bearer {token}"}]}
+        res = {"status": 200, "content": {"mimeType": "application/json", "text": "{}"}}
+        exchange = s.build_exchange({"request": req, "response": res}, "A")
+        self.assertIn("alice@juice-sh.op", exchange.self_ids)
+        self.assertNotIn(token, exchange.raw_request)  # token still masked
+
+    def test_harvest_keeps_jwt_ids(self):
+        token = self._token({"sub": "7"})
+        req = {"method": "GET", "url": "https://h/x", "queryString": [],
+               "headers": [{"name": "Authorization", "value": f"Bearer {token}"}]}
+        res = {"status": 200, "content": {"mimeType": "application/json", "text": "{}"}}
+        exchange = s.build_exchange({"request": req, "response": res}, "A")
+        s.harvest_self_ids([exchange])
+        self.assertIn("7", exchange.self_ids)
+
+
+class SelfEndpoints(unittest.TestCase):
+    def test_whoami_and_userinfo_match(self):
+        self.assertTrue(s.SELF_RE.search("GET https://h/rest/user/whoami"))
+        self.assertTrue(s.SELF_RE.search("GET https://h/oauth/userinfo"))
+        self.assertTrue(s.SELF_RE.search("GET https://h/api/me"))
+
+    def test_plural_accounts_is_not_self(self):
+        # /accounts/{id} is a foreign object, not the caller's own /account.
+        self.assertFalse(s.SELF_RE.search("GET https://h/api/accounts/123"))
+        self.assertFalse(s.SELF_RE.search("GET https://h/messages"))
+
+
+class Backend(unittest.TestCase):
+    """Pluggable LLM backend: Ollama (default) or OpenAI-compatible API (v0.4)."""
+
+    def tearDown(self):
+        s.PROVIDER = "ollama"
+
+    def test_openai_parses_choices(self):
+        fake = mock.Mock()
+        fake.raise_for_status = lambda: None
+        fake.json.return_value = {"choices": [{"message": {"content": "RISK: LOW\n"}}]}
+        with mock.patch.object(s.requests, "post", return_value=fake) as post:
+            out = s.call_model_api("https://api.x/v1", "k", "m", "sys", "prompt")
+        self.assertEqual(out, "RISK: LOW")
+        url = post.call_args.args[0] if post.call_args.args else post.call_args.kwargs["url"]
+        self.assertTrue(url.endswith("/chat/completions"))
+
+    def test_dispatch_routes_to_ollama_by_default(self):
+        with mock.patch.object(s, "call_model_ollama", return_value="OK") as ol:
+            self.assertEqual(s.call_model("http://x", "m", "p"), "OK")
+        ol.assert_called_once()
+
+    def test_dispatch_routes_to_api_when_openai(self):
+        s.PROVIDER = "openai"
+        with mock.patch.object(s, "call_model_api", return_value="OK") as api:
+            self.assertEqual(s.call_model("http://x", "m", "p"), "OK")
+        api.assert_called_once()
+
+    def test_system_prompt_comes_from_modelfile(self):
+        # The API backend must send the same instructions baked into the model.
+        self.assertIn("bug bounty hunter specialised in access control", s.SYSTEM_PROMPT)
+        self.assertIn("OUTPUT CONTRACT", s.SYSTEM_PROMPT)
+
+
+class RateLimit(unittest.TestCase):
+    def test_rate_must_be_positive(self):
+        self.assertRaises(ValueError, ratelimit.RateLimiter, 0)
+        self.assertRaises(ValueError, ratelimit.RateLimiter, -1)
+
+    def test_spacing_is_enforced(self):
+        limiter = ratelimit.RateLimiter(rate_per_sec=50, burst=1)
+        start = time.monotonic()
+        for _ in range(4):
+            limiter.acquire("host")
+        # 1 immediate + 3 spaced at 1/50s each = ~0.06s; allow timing slack.
+        self.assertGreaterEqual(time.monotonic() - start, 0.03)
+
+    def test_per_host_buckets_are_independent(self):
+        limiter = ratelimit.RateLimiter(rate_per_sec=1, burst=1)
+        start = time.monotonic()
+        limiter.acquire("a")   # first token on each host is immediate
+        limiter.acquire("b")
+        self.assertLess(time.monotonic() - start, 0.5)
+
+
+class ActiveConfirm(unittest.TestCase):
+    def _resp(self, body):
+        fake = mock.Mock()
+        fake.raise_for_status = lambda: None
+        fake.text = body
+        fake.status_code = 200
+        return fake
+
+    def test_parse_header_args(self):
+        self.assertEqual(active.parse_header_args(["Authorization: Bearer x"]),
+                         {"Authorization": "Bearer x"})
+        self.assertRaises(ValueError, active.parse_header_args, ["no-colon"])
+
+    def test_confirm_returns_own_overlap(self):
+        limiter = ratelimit.RateLimiter(1000)
+        resp = self._resp('{"email":"alice@juice-sh.op"}')
+        with mock.patch.object(active.requests, "get", return_value=resp):
+            out = active.confirm_candidate("https://h/api/Users/1", {"Cookie": "t"},
+                                           limiter, {"alice@juice-sh.op", "bob@juice-sh.op"})
+        self.assertEqual(out["status"], 200)
+        self.assertEqual(out["own_overlap"], ["alice@juice-sh.op"])
+
+    def test_confirm_stops_on_third_party_pii(self):
+        limiter = ratelimit.RateLimiter(1000)
+        resp = self._resp('{"email":"stranger@victim.com"}')  # not one of our own accounts
+        with mock.patch.object(active.requests, "get", return_value=resp):
+            with self.assertRaises(active.ForeignDataStop):
+                active.confirm_candidate("https://h/api/Users/9", {"Cookie": "t"},
+                                         limiter, {"alice@juice-sh.op", "bob@juice-sh.op"})
+
+
+class H1Scope(unittest.TestCase):
+    def test_fetch_scope_parses_eligible_assets(self):
+        page = mock.Mock()
+        page.raise_for_status = lambda: None
+        page.json.return_value = {
+            "data": [
+                {"attributes": {"eligible_for_submission": True, "asset_type": "URL",
+                                "asset_identifier": "https://a.example.com"}},
+                {"attributes": {"eligible_for_submission": True, "asset_type": "WILDCARD",
+                                "asset_identifier": "*.example.com"}},
+                {"attributes": {"eligible_for_submission": False, "asset_type": "URL",
+                                "asset_identifier": "https://out.example.com"}},
+                {"attributes": {"eligible_for_submission": True, "asset_type": "OTHER",
+                                "asset_identifier": "com.example.app"}},
+            ],
+            "links": {"next": None},
+        }
+        with mock.patch.object(h1_scope.requests, "get", return_value=page):
+            scope = h1_scope.fetch_scope("acme", "user", "token")
+        self.assertIn("https://a.example.com", scope)
+        self.assertIn("*.example.com", scope)
+        self.assertNotIn("https://out.example.com", scope)  # ineligible dropped
+        self.assertNotIn("com.example.app", scope)          # non-web asset dropped
+
+
+class ReportGate(unittest.TestCase):
+    def _analysis(self, notes, risk="HIGH", conf=0.8, text="IMPACT: x\nPOC: 1) y"):
+        a = ex("A", "https://h/api/v1/users/1001")
+        b = ex("B", "https://h/api/v1/users/1001")
+        group = s.Group([a, b], "object", notes=list(notes))
+        return s.Analysis(group=group, risk=risk, confidence=conf, text=text)
+
+    def test_proven_high_is_reportable(self):
+        ok, checks = s.reportability(
+            self._analysis(["account B received data belonging to A: v@x.com"]))
+        self.assertTrue(ok, [c for c in checks if not c[1]])
+
+    def test_false_positive_marker_is_not_reportable(self):
+        ok, _ = s.reportability(self._analysis(["no self-identifiers for either account"]))
+        self.assertFalse(ok)
+
+    def test_low_confidence_is_not_reportable(self):
+        ok, _ = s.reportability(
+            self._analysis(["account B received data belonging to A: v@x.com"], conf=0.3))
+        self.assertFalse(ok)
+
+    def test_missing_poc_is_not_reportable(self):
+        ok, _ = s.reportability(
+            self._analysis(["account B received data belonging to A: v@x.com"],
+                           text="IMPACT: x (no poc line)"))
+        self.assertFalse(ok)
+
+
+class SharedResourceFP(unittest.TestCase):
+    """A public/shared resource (app config, a public list) returns the same body
+    to everyone; that identical copy must not be mistaken for cross-account access
+    to A's private object. Models the Juice Shop
+    /rest/admin/application-configuration false positive seen in live testing."""
+
+    def test_identical_public_body_without_object_id_is_demoted(self):
+        body = '{"email":"support@shop.example"}'
+        a = ex("A", "https://h/rest/admin/application-configuration", body=body)
+        b = ex("B", "https://h/rest/admin/application-configuration", body=body)
+        group = s.Group([a, b], "object")
+        s.compute_signals(group)
+        self.assertTrue(any(n.startswith("shared/public resource") for n in group.notes))
+        self.assertFalse(any(n.startswith("account B received") for n in group.notes))
+
+    def test_identical_body_with_object_id_is_still_proof(self):
+        body = '{"email":"alice@shop.example"}'
+        a = ex("A", "https://h/api/v1/users/1001", body=body)
+        b = ex("B", "https://h/api/v1/users/1001", body=body)
+        group = s.Group([a, b], "object")
+        s.compute_signals(group)
+        self.assertTrue(any(n.startswith("account B received data belonging to A")
+                            for n in group.notes))
+        self.assertFalse(any(n.startswith("shared/public resource") for n in group.notes))
+
+    def test_demoted_public_resource_is_not_reportable(self):
+        body = '{"email":"support@shop.example"}'
+        a = ex("A", "https://h/rest/admin/application-configuration", body=body)
+        b = ex("B", "https://h/rest/admin/application-configuration", body=body)
+        group = s.Group([a, b], "object")
+        s.compute_signals(group)
+        analysis = s.Analysis(group=group, risk="HIGH", confidence=0.8,
+                              text="IMPACT: x\nPOC: 1) y")
+        ok, _ = s.reportability(analysis)
+        self.assertFalse(ok)
+
+
+class CaptureHelpers(unittest.TestCase):
+    """Pure helpers of the active capture module - testable without Playwright."""
+
+    def test_is_replayable_skips_static_assets(self):
+        self.assertTrue(capture._is_replayable("https://h/rest/basket/5"))
+        self.assertTrue(capture._is_replayable("https://h/api/Users/3"))
+        self.assertFalse(capture._is_replayable("https://h/main-es2015.js"))
+        self.assertFalse(capture._is_replayable("https://h/styles.css"))
+
+    def test_session_init_script_none_when_file_missing(self):
+        self.assertIsNone(capture._session_init_script("/no/such/auth.state.json"))
+
+    def test_session_init_script_restores_snapshot(self):
+        import os
+        import tempfile
+        folder = tempfile.mkdtemp()
+        auth = os.path.join(folder, "a.state.json")
+        with open(auth + ".session.json", "w", encoding="utf-8") as fh:
+            json.dump({"origin": "http://localhost:3000",
+                       "sessionStorage": {"bid": "5"}}, fh)
+        script = capture._session_init_script(auth)
+        self.assertIsNotNone(script)
+        assert script is not None  # for type-checkers
+        self.assertIn("sessionStorage.setItem", script)
+        self.assertIn("localhost:3000", script)
+        self.assertIn("bid", script)
 
 
 class Contract(unittest.TestCase):

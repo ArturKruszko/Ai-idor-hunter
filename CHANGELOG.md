@@ -1,5 +1,141 @@
 # Changelog
 
+## [0.4.0] - 2026-12-29
+
+A pluggable model backend and JWT identity harvesting (passive), plus an opt-in
+ACTIVE layer - headless two-account capture, minimal confirmation, a global rate
+limiter, HackerOne auto-scope and a reportability gate. The scanner stays passive
+by default; every active path is off unless explicitly asked for, and when asked
+it is GET-only, rate-limited, scoped, stops on third-party data, and never
+submits (human-in-the-loop is kept at the one step that matters).
+
+### Fixed (live test on OWASP Juice Shop)
+
+A live end-to-end run on Juice Shop surfaced three real defects in the newest
+(active) code. The detection engine itself behaved correctly - it refused to
+fabricate an IDOR - but `capture.py` could not actually prove the basket IDOR,
+and one false positive slipped through the gate. All three are now fixed, and a
+fresh run confirmed a real basket IDOR end to end (see **Result** below).
+
+- `capture.py`: **request-replay instead of page-replay.** The old `_replay`
+  re-opened account A's *page* URLs as account B; on a bearer-token SPA
+  (Angular/React) B's app then fetched **B's own** object ids, so the two HARs
+  never touched the same object and a real IDOR could never be proven (observed
+  live: both accounts only ever hit `/rest/basket/<their own id>`). Capture now
+  records the actual in-scope GET **requests** account A issues
+  (`/rest/basket/5`, `/api/Users/3`, ...) and replays those exact URLs from
+  inside B's page via `fetch`, carrying B's own bearer (sniffed from B's
+  localStorage) and cookies. If B gets 200 + A's data, that is a genuine IDOR.
+  Static assets are skipped on replay; the route guard (GET-only, in-scope,
+  rate-limited) governs the replayed fetches too.
+- `login_once.py` + `capture.py`: **sessionStorage is now snapshot and
+  restored.** Playwright's `storageState` persists cookies and localStorage but
+  **not** sessionStorage, where Juice Shop keeps the basket id `bid`. Without it
+  the headless app computed `parseInt(null) = NaN` and requested
+  `/rest/basket/NaN` - no real id to replay. `login_once.py` now writes a
+  companion `<out>.session.json` (sessionStorage snapshot) and `capture.py`
+  restores it with an init script before app code runs, per origin. New files
+  are git-ignored (`*.session.json`).
+- `scanner.py`: **public/shared resources no longer count as cross-account
+  proof.** A resource served identically to everyone (Juice Shop's
+  `/rest/admin/application-configuration`, a public product list) made A's
+  "personal-looking" strings appear in B's byte-identical copy, firing the
+  "account B received data belonging to A" proof. The leak is now demoted to a
+  non-proof `shared/public resource` note (added to `FP_NOTE_PREFIXES`) when the
+  bodies are identical AND the endpoint path carries no object id AND B requested
+  none of A's identifiers AND the leaked values are not A's own self-ids. A real
+  per-object IDOR (id in the path) is unaffected.
+- `tests/test_scanner.py`: 6 new tests - `SharedResourceFP` (public body demoted,
+  object-id body still proof, demoted finding not reportable) and
+  `CaptureHelpers` (static-asset skip, sessionStorage init-script build). 65
+  tests total, up from 59.
+- `live_test.py`: one-command orchestrator for a local lab - runs `login_once`
+  (A then B), `capture.py`, then passive detection, and prints a verdict. You log
+  in by hand; nothing is submitted.
+
+**Result (confirmed on re-run).** With all three fixes, a fresh headless capture
+of two Juice Shop accounts (alice = JWT id `26`, bob = JWT id `27`) produced
+`CROSS-ACCOUNT PROOF = 1`: `GET /rest/basket/6` at signal 5, note *"account B's
+response contains identifier(s) of A: 26"*. Manual confirmation - a single GET to
+`/rest/basket/6` carrying bob's bearer - returned HTTP 200 with a basket owned by
+`UserId: 26` (alice's items), i.e. bob reading alice's basket with no ownership
+check. Before the fixes the same run yielded `/rest/basket/NaN` and zero real
+proof; the earlier false positive (`/rest/admin/application-configuration`) no
+longer appears as proof. This is a lab target (OWASP Juice Shop is intentionally
+vulnerable), so it is a validation of the capture→detect→confirm chain, not a
+submitted finding.
+
+### Added
+
+- `scanner.py`: **pluggable LLM backend.** `--provider openai` sends the run to
+  any OpenAI-compatible `/chat/completions` endpoint (OpenAI, OpenRouter, a
+  local OpenAI-compatible server) instead of local Ollama (`--provider ollama`,
+  the default). The system prompt is read from the Modelfile so both backends
+  behave the same. The key is read from an env var (`--api-key-env`, default
+  `IDOR_HUNTER_API_KEY`), never the command line. New flags `--provider`,
+  `--api-base`, `--api-key-env`; `call_model` now dispatches to
+  `call_model_ollama` / `call_model_api`. No new dependency - still `requests`.
+- `scanner.py`: **JWT identity harvesting.** `build_exchange()` decodes the
+  base64url *payload* of any bearer/cookie JWT (via `jwt_identities()`) before
+  the header is masked, and seeds `self_ids` from `sub`/`email`/id-style claims.
+  `harvest_self_ids()` now keeps those ids and merges them with any `/me`-style
+  finds. A JWT/OIDC app (Juice Shop and most modern SPAs) now populates the
+  cross-account signal without manual `--id-a`/`--id-b`. The token itself is
+  never stored or printed.
+- `scanner.py`: `SELF_RE` widened to `whoami`, `userinfo`, and singular
+  `account`/`profile` (not the plural `/accounts/{id}`, which is a foreign
+  object), so self-identity endpoints beyond `/me` are recognized.
+- `tests/test_scanner.py`: 10 new tests - `JwtHarvest` (payload decode, garbage
+  rejection, build-exchange harvest, harvest merge), `SelfEndpoints` (whoami /
+  userinfo match, plural-accounts does not), `Backend` (OpenAI parse, dispatch
+  routing both ways, system prompt sourced from the Modelfile). 48 tests total,
+  up from 38 in 0.3.4.
+- `ratelimit.py`: `RateLimiter` - a thread-safe per-host token bucket. Any
+  number of workers stay under `--rate` req/s *combined* (set it to the
+  program's cap, e.g. 5 for Hack CERT Polska). The compliance backbone for every
+  active path, fully unit-tested with no network.
+- `capture.py`: headless two-account HAR capture (ACTIVE, Playwright). Logs in
+  as A from a saved `storageState`, crawls same-origin in-scope pages GET-only,
+  then replays A's URLs as B - producing `account_a.har`/`account_b.har`. A
+  per-request route guard aborts every non-GET, off-scope and heavy-subresource
+  request and rate-limits the rest. Playwright is an optional extra
+  (`requirements-active.txt`); the passive core still needs only `requests`.
+- `active.py` + `scanner.py --confirm`: after triage, one minimal GET as account
+  B against each reportable candidate, rate-limited, GET-only, redirects off.
+  Raises `ForeignDataStop` and halts the moment a response carries PII belonging
+  to neither of your own two accounts; keeps the overlap proof, never the body.
+  `--confirm-header` carries B's session; `--rate` sets the cap.
+- `scanner.py`: `reportability()` - a deterministic 7-check gate (cross-account
+  proof, real pairing, no false-positive marker, HIGH/MEDIUM, confidence >= 0.5,
+  IMPACT, POC) before a finding is worth a human's time. `--draft DIR` writes one
+  markdown file per passing candidate (one vulnerability per report) with the
+  gate checklist, any `--confirm` result, and a "review and submit by hand"
+  banner. Nothing auto-submits, ever.
+- `h1_scope.py` + `scanner.py --h1-program`: fill `--scope` from a HackerOne
+  program's eligible structured scope (read-only API; token read from the
+  environment). Kills the "forgot --scope" class of mistakes.
+- `tests/test_scanner.py`: +11 more tests (RateLimit spacing/per-host,
+  ActiveConfirm own-overlap + third-party stop + header parsing, H1Scope
+  parsing, ReportGate pass/fail). **59 tests total.**
+
+- `pyproject.toml`: pip-installable (`pip install -e .`) with console commands
+  `idor-hunter`, `idor-hunter-capture`, `idor-hunter-login`, plus `[active]` and
+  `[dev]` extras. `.github/workflows/ci.yml`: `ruff` + `mypy` + the test suite on
+  Python 3.10/3.11/3.12. All three pass clean on this release.
+- `QUICKSTART.md`, `login_once.py`: onboarding. A four-step quick start
+  (install -> verify -> capture -> triage) and a helper that saves a Playwright
+  `storageState` after you log in by hand, so `capture.py` needs no Playwright
+  knowledge. `scanner.py --help` now ends with runnable examples; `.gitignore`
+  excludes `*.state.json` and `drafts/`.
+
+### Changed
+
+- Exit-code `2` message generalized from "Ollama or model missing" to "backend
+  or model missing" (it now also fires when `--provider openai` has no key).
+- New optional dependency for active capture only (`playwright`, in
+  `requirements-active.txt`). The passive pipeline is unchanged and still
+  depends on `requests` alone.
+
 ## [0.3.4] - 2026-12-25
 
 Prompted by the earlier live-traffic validation against the Meta Bug Bounty
