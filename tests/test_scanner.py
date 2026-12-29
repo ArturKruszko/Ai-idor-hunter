@@ -8,10 +8,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import generate_dataset as gen  # noqa: E402
-
 import active  # noqa: E402
 import capture  # noqa: E402
+import generate_dataset as gen  # noqa: E402
 import h1_scope  # noqa: E402
 import ratelimit  # noqa: E402
 import scanner as s  # noqa: E402
