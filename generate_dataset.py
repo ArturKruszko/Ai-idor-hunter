@@ -34,9 +34,9 @@ import json
 import random
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 HOSTS = ("api.example.com", "app.example.com", "internal.example.org", "example.net")
 

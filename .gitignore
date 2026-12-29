@@ -2,7 +2,18 @@
 *.gguf
 venv/
 __pycache__/
+*.egg-info/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
 
 # Sensitive traffic captures & local audit reports
 *.har
+*.HAR
 report.md
+report.json
+
+# Active-mode secrets & outputs (hold live sessions / findings)
+*.state.json
+*.session.json
+drafts/

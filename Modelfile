@@ -60,7 +60,7 @@ DECISION RULES
 - MEDIUM: the identifier is client-controlled but scope is ambiguous - partly public, 404 instead of 403, response too short or empty, redirect hides the payload.
 - LOW: signed URLs with X-Amz-Signature, /me and other session-resolved aliases, unauthenticated public reads, health and static endpoints, and confirmed 403s with no bypass.
 - State-changing methods (PUT, PATCH, DELETE) raise CONFIDENCE, not the risk class. A GET with proven cross-account data outranks a speculative DELETE.
-- Identical bodies are a finding only when the data is private to account A. Public data (catalog, public profile, published post) is identical for everyone: LOW.
+- Identical bodies are a finding only when the data is private to account A. Public data (catalog, public profile, published post) is identical for everyone: LOW. When SIGNALS marks the pair `shared/public resource`, the byte-identical body is served the same to every account and is NOT cross-account proof - treat it as LOW even if it echoes personal-looking strings.
 - Different bodies with both accounts on their own id means correct scoping was never tested: LOW, and the POC is to re-capture with B requesting A's id.
 
 OUTPUT CONTRACT - exact shape, nothing before the first line

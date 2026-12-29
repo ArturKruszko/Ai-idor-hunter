@@ -713,3 +713,6 @@ batches where you only want a first pass.
 | Endpoint budget burned on telemetry/logging calls | `--no-noise-filter` was passed, or the SPA uses a telemetry path not in `DEFAULT_NOISE_PATHS` | Check the console for the `[*] Noise filter dropped N ...` line; if it's absent and `--max-endpoints` fills with `/logging`-style calls, that path isn't in the fixed list yet. |
 | Findings say `no self-identifiers for either account ...` | No `/me`-style endpoint was harvested and `--id-a`/`--id-b` were not supplied | Re-run with `--id-a`/`--id-b` set to your two real test accounts' ids, so the scanner can tell "B reached A's object" from "both accounts got the same test payload". |
 | Findings say `the only client-controlled-looking field is a bracketed/array list position ...` | The single-exchange evidence is a `name[0]`/`RemoveAtIndex=0`-style position, not a path id or duplicated parameter | Confirm whether the endpoint has a global id for the item at all; if so, re-test with that id across two accounts instead of relying on this exchange alone. |
+## License
+
+MIT - see [LICENSE](LICENSE). Use this tool only against targets you are explicitly authorized to test.

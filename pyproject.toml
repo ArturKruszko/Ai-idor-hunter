@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-idor-hunter"
+version = "0.4.0"
+description = "Passive IDOR / broken-access-control triage over HAR exports, with an opt-in active layer."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Artur Kruszko" }]
+keywords = ["idor", "bug-bounty", "security", "har", "access-control", "appsec"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+]
+dependencies = ["requests"]
+
+[project.optional-dependencies]
+# Active capture only (capture.py / login_once.py). The passive core needs none of this.
+active = ["playwright>=1.40"]
+# Tooling used by CI.
+dev = ["ruff", "mypy"]
+
+[project.scripts]
+idor-hunter = "scanner:main"
+idor-hunter-capture = "capture:main"
+idor-hunter-login = "login_once:main"
+
+# Flat layout: these top-level modules are shipped as-is. Prefer an editable
+# install (`pip install -e .`) so the Modelfile stays next to scanner.py and the
+# API backend uses the full baked system prompt rather than the fallback.
+[tool.setuptools]
+py-modules = ["scanner", "active", "ratelimit", "h1_scope", "capture", "login_once", "generate_dataset"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP"]
+# Long lines live in prompts, few-shots and help text, where wrapping hurts.
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_return_any = false
+check_untyped_defs = false
